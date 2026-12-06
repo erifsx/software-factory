@@ -11,6 +11,7 @@ import (
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
 const codeowners = `# factory:frame-begin
@@ -61,6 +62,8 @@ func healthy(t *testing.T) (Env, *config.Config) {
 		GH:     gh,
 		Host:   ghhost.ForHost("github.com"),
 		Root:   root,
+		User:   &userconfig.Config{Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"}},
+		Getenv: func(string) string { return "" },
 	}, config.Default()
 }
 
@@ -306,5 +309,75 @@ func TestFormat(t *testing.T) {
 	want := "✓ a — fine\n! b — meh\n  fix: do x\n✗ c — bad\n"
 	if b.String() != want {
 		t.Fatalf("%q", b.String())
+	}
+}
+
+func TestOPSignerCheck(t *testing.T) {
+	env, cfg := healthy(t)
+	r := find(t, Run(env, cfg), "op signer")
+	if r.Status != OK || r.Detail != "prefer --signer op:op://<vault>/<item>: 1Password asks on every signature" {
+		t.Fatalf("%+v", r)
+	}
+	env.LookPath = func(n string) (string, error) {
+		if n == "op" {
+			return "", errors.New("not found")
+		}
+		return "/bin/" + n, nil
+	}
+	if r := find(t, Run(env, cfg), "op signer"); r.Status != Warn || r.Fix != "brew install 1password-cli" {
+		t.Fatalf("%+v", r)
+	}
+	// The 1Password agent line warns that it reuses approvals.
+	if r := find(t, Run(env, cfg), "1password agent"); !strings.Contains(r.Detail, "reuses approvals") ||
+		!strings.Contains(r.Detail, `"Ask approval for each new: request"`) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestSigningConfigCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		user   *userconfig.Config
+		err    error
+		env    string
+		want   Status
+		detail []string
+	}{
+		"op from user config": {&userconfig.Config{Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"}}, nil, "",
+			OK, []string{"signer op", "op://Work/abc", "user config"}},
+		"op from env": {&userconfig.Config{Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"}}, nil, "op://Env/x",
+			OK, []string{"signer op", "op://Env/x", "env $FACTORY_OP_KEY_REF"}},
+		"op missing ref": {&userconfig.Config{Signing: userconfig.Signing{Signer: "op"}}, nil, "",
+			Warn, []string{"signer op", "missing"}},
+		"no signer": {&userconfig.Config{}, nil, "",
+			OK, []string{"signer not set", "op_key_ref missing"}},
+		"1password agent signer": {&userconfig.Config{Signing: userconfig.Signing{Signer: "1password"}}, nil, "",
+			Warn, []string{"signer 1password", "agent signer may reuse cached approvals; prefer op"}},
+		"mac with ref": {&userconfig.Config{Signing: userconfig.Signing{Signer: "mac", OPKeyRef: "op://W/i"}}, nil, "",
+			OK, []string{"signer mac", "op://W/i", "user config"}},
+		"bad config": {nil, errors.New("parse f.yaml: boom"), "",
+			Fail, []string{"parse f.yaml: boom"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, cfg := healthy(t)
+			env.User, env.UserErr = tc.user, tc.err
+			env.Getenv = func(k string) string {
+				if k == userconfig.EnvOPKeyRef {
+					return tc.env
+				}
+				return ""
+			}
+			r := find(t, Run(env, cfg), "signing config")
+			if r.Status != tc.want {
+				t.Fatalf("%+v", r)
+			}
+			for _, d := range tc.detail {
+				if !strings.Contains(r.Detail, d) {
+					t.Errorf("detail %q lacks %q", r.Detail, d)
+				}
+			}
+			if r.Status != OK && r.Fix == "" {
+				t.Errorf("no fix: %+v", r)
+			}
+		})
 	}
 }

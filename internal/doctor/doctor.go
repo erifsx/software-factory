@@ -19,6 +19,7 @@ import (
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
 	"github.com/erifsx/software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
 // Status is the outcome of one check.
@@ -55,6 +56,11 @@ type Env struct {
 	// error from loading .factory/config.yaml, if any.
 	Root      string
 	ConfigErr error
+	// User is the per-person config (~/.config/factory/factory.yaml); UserErr
+	// is the error loading it. Getenv reads the environment (nil: os.Getenv).
+	User    *userconfig.Config
+	UserErr error
+	Getenv  func(string) string
 }
 
 const notInRepoFix = "run inside a factory-enabled git repo"
@@ -131,10 +137,15 @@ func Run(env Env, cfg *config.Config) []Result {
 	signers, haveSigners := countSigners(env)
 
 	if sock := ratify.OnePasswordSocket(); sock != "" && exists(env, sock) {
-		add("1password agent", OK, "socket found; make sure 1Password requires approval on every use", "")
+		add("1password agent", OK, `socket found; the agent reuses approvals unless 1Password is set to "Ask approval for each new: request"`, "")
 	} else {
-		add("1password agent", Warn, "socket not found",
+		add("1password agent", Warn, `socket not found; if enabled, the agent reuses approvals unless 1Password is set to "Ask approval for each new: request"`,
 			"1Password → Settings → Developer → Use the SSH agent; set 'Ask approval for each new application' to every use")
+	}
+	if _, err := env.LookPath("op"); err != nil {
+		add("op signer", Warn, "op not found on PATH", "brew install 1password-cli")
+	} else {
+		add("op signer", OK, "prefer --signer op:op://<vault>/<item>: 1Password asks on every signature", "")
 	}
 	if sock := ratify.SecretiveSocket(); sock != "" && exists(env, sock) {
 		add("secretive agent", OK, "socket found", "")
@@ -144,11 +155,51 @@ func Run(env Env, cfg *config.Config) []Result {
 		add("secretive agent", Warn, "socket not found", "brew install secretive")
 	}
 
+	rs = append(rs, signingCheck(env))
 	rs = append(rs, configChecks(env, cfg)...)
 	rs = append(rs, signersCheck(env, signers, haveSigners))
 	rs = append(rs, hostCheck(env))
 	rs = append(rs, enforcement(env))
 	return rs
+}
+
+// signingCheck reports the user config's default signer and where a bare
+// --signer op would find its 1Password item reference.
+func signingCheck(env Env) Result {
+	const name = "signing config"
+	const fix = "set signing.op_key_ref: op://<vault>/<item> in ~/.config/factory/factory.yaml (or export FACTORY_OP_KEY_REF)"
+	if env.UserErr != nil {
+		return Result{name, Fail, env.UserErr.Error(), "fix ~/.config/factory/factory.yaml (or the file named by $FACTORY_CONFIG)"}
+	}
+	user := env.User
+	if user == nil {
+		user = &userconfig.Config{}
+	}
+	getenv := env.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	signer := "signer not set (each command uses its default)"
+	isOP := user.Signing.Signer == "op"
+	if s := user.Signing.Signer; s != "" {
+		signer = "signer " + s
+	}
+	if user.Signing.Signer == "1password" {
+		return Result{name, Warn, signer + ": agent signer may reuse cached approvals; prefer op",
+			"set signing.signer: op and signing.op_key_ref: op://<vault>/<item> in ~/.config/factory/factory.yaml"}
+	}
+	ref, src, err := userconfig.ResolveOPRef("op", user, getenv)
+	switch {
+	case src == userconfig.SourceMissing && isOP:
+		return Result{name, Warn, signer + "; op_key_ref missing", fix}
+	case src == userconfig.SourceMissing:
+		return Result{name, OK, signer + "; op_key_ref missing (needed only for --signer op)", ""}
+	case err != nil && isOP:
+		return Result{name, Fail, signer + "; " + err.Error(), fix}
+	case err != nil:
+		return Result{name, Warn, signer + "; " + err.Error(), fix}
+	}
+	return Result{name, OK, fmt.Sprintf("%s; op_key_ref %s (from %s)", signer, ref, src), ""}
 }
 
 // ghesNote warns that Actions on GitHub Enterprise Server only has the actions
