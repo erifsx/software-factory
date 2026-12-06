@@ -51,7 +51,7 @@ func gitRepo(t *testing.T, origin string) string {
 func TestDoctorUsesRepoDirRemote(t *testing.T) {
 	dir := gitRepo(t, "git@ghes.corp.example:acme/widgets.git")
 	f := github.NewFake()
-	f.Err["RepoPrivate"] = errors.New("fake: no such repo")
+	f.Err["DefaultBranch"] = errors.New("fake: no such repo")
 	got := useFake(t, f)
 	var out bytes.Buffer
 	root := NewRoot(&out)
@@ -87,5 +87,22 @@ func TestDoctorUnparseableOriginFails(t *testing.T) {
 	}
 	if got.Web != "" {
 		t.Fatalf("client built: %+v", *got)
+	}
+}
+
+func TestFlagErrorsExit3(t *testing.T) {
+	for _, args := range [][]string{
+		{"doctor", "--bogus"},
+		{"keys", "--bogus"},
+		{"keys", "add", "--bogus"},
+	} {
+		var out bytes.Buffer
+		root := NewRoot(&out)
+		root.SetArgs(args)
+		err := root.Execute()
+		var ee *ExitError
+		if !errors.As(err, &ee) || ee.Code != 3 {
+			t.Errorf("%v: err = %v\n%s", args, err, out.String())
+		}
 	}
 }

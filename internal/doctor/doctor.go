@@ -257,6 +257,9 @@ func signersCheck(env Env, n int, ok bool) Result {
 	return Result{name, OK, fmt.Sprintf("%d signer keys", n), ""}
 }
 
+// checkName is the check run that enforces the frame.
+const checkName = "factory/frame"
+
 func enforcement(env Env) Result {
 	const name = "enforcement"
 	skipped := Result{name, Warn, "skipped: no GitHub access", ""}
@@ -266,27 +269,21 @@ func enforcement(env Env) Result {
 	couldNot := func(err error) Result {
 		return Result{name, Warn, "could not determine enforcement mode: " + err.Error(), ""}
 	}
-	private, err := env.GH.RepoPrivate(env.Repo)
-	if err != nil {
-		return couldNot(err)
-	}
-	if !private {
-		return Result{name, OK, "enforced", ""}
-	}
 	branch := env.Branch
 	if branch == "" {
+		var err error
 		if branch, err = env.GH.DefaultBranch(env.Repo); err != nil {
 			return couldNot(err)
 		}
 	}
-	const advisory = "advisory mode: required checks can't block merges here; you are the enforcer"
-	protected, err := env.GH.BranchProtected(env.Repo, branch)
+	const advisory = "advisory mode: factory/frame is not a required check here; you are the enforcer"
+	checks, err := env.GH.RequiredChecks(env.Repo, branch)
 	switch {
 	case errors.Is(err, github.ErrProtectionUnknown):
 		return Result{name, Warn, advisory + " (protection not readable or not available on this plan)", ""}
 	case err != nil:
 		return couldNot(err)
-	case !protected:
+	case !slices.Contains(checks, checkName):
 		return Result{name, Warn, advisory, ""}
 	}
 	return Result{name, OK, "enforced", ""}

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/cli/go-gh/v2/pkg/api"
@@ -50,12 +52,11 @@ type Client interface {
 	PRsForCommit(repo, sha string) ([]PR, error)
 	// DefaultBranch returns the repository's default branch name.
 	DefaultBranch(repo string) (string, error)
-	// BranchProtected reports whether branch requires status checks, through
-	// a ruleset or classic branch protection. A 404 means not protected.
-	// A 403 from either endpoint returns an error wrapping ErrProtectionUnknown.
-	BranchProtected(repo, branch string) (bool, error)
-	// RepoPrivate reports whether the repository is private.
-	RepoPrivate(repo string) (bool, error)
+	// RequiredChecks lists the status check contexts branch requires, from
+	// its rulesets and its classic branch protection (sorted, deduplicated).
+	// A 404 from an endpoint means it requires none. A 403 from either
+	// endpoint returns an error wrapping ErrProtectionUnknown.
+	RequiredChecks(repo, branch string) ([]string, error)
 	// Entry returns the git identity "<mode> <type> <oid>" of path at the
 	// commit ref; ok is false if no such entry exists.
 	Entry(repo, ref, path string) (id string, ok bool, err error)
@@ -608,54 +609,60 @@ func (c *restClient) PRsForCommit(repo, sha string) ([]PR, error) {
 	return out, nil
 }
 
-func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
+func (c *restClient) RequiredChecks(repo, branch string) ([]string, error) {
 	rp, err := repoPath(repo)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	b := url.PathEscape(branch)
+	set := map[string]bool{}
 	rules, err := getAll[struct {
-		Type string `json:"type"`
+		Type       string `json:"type"`
+		Parameters struct {
+			RequiredStatusChecks []struct {
+				Context string `json:"context"`
+			} `json:"required_status_checks"`
+		} `json:"parameters"`
 	}](c.api, rp+"/rules/branches/"+b+"?per_page=100")
 	if isStatus(err, http.StatusForbidden) {
-		return false, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
+		return nil, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
 	}
 	if err != nil && !isStatus(err, http.StatusNotFound) {
-		return false, err
+		return nil, err
 	}
 	for _, r := range rules {
-		if r.Type == "required_status_checks" {
-			return true, nil
+		if r.Type != "required_status_checks" {
+			continue
+		}
+		for _, rc := range r.Parameters.RequiredStatusChecks {
+			set[rc.Context] = true
 		}
 	}
 	var prot struct {
-		RequiredStatusChecks *json.RawMessage `json:"required_status_checks"`
+		RequiredStatusChecks *struct {
+			Contexts []string `json:"contexts"`
+			Checks   []struct {
+				Context string `json:"context"`
+			} `json:"checks"`
+		} `json:"required_status_checks"`
 	}
 	err = c.api.Get(rp+"/branches/"+b+"/protection", &prot)
-	if isStatus(err, http.StatusNotFound) {
-		return false, nil
+	switch {
+	case isStatus(err, http.StatusForbidden):
+		return nil, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
+	case isStatus(err, http.StatusNotFound):
+	case err != nil:
+		return nil, err
+	case prot.RequiredStatusChecks != nil:
+		for _, ctx := range prot.RequiredStatusChecks.Contexts {
+			set[ctx] = true
+		}
+		for _, ch := range prot.RequiredStatusChecks.Checks {
+			set[ch.Context] = true
+		}
 	}
-	if isStatus(err, http.StatusForbidden) {
-		return false, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
-	}
-	if err != nil {
-		return false, err
-	}
-	return prot.RequiredStatusChecks != nil && string(*prot.RequiredStatusChecks) != "null", nil
-}
-
-func (c *restClient) RepoPrivate(repo string) (bool, error) {
-	rp, err := repoPath(repo)
-	if err != nil {
-		return false, err
-	}
-	var r struct {
-		Private bool `json:"private"`
-	}
-	if err := c.api.Get(rp, &r); err != nil {
-		return false, err
-	}
-	return r.Private, nil
+	delete(set, "")
+	return slices.Sorted(maps.Keys(set)), nil
 }
 
 func (c *restClient) DefaultBranch(repo string) (string, error) {

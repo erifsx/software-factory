@@ -187,6 +187,7 @@ func resolveKey(signer, comment string) (string, error) {
 
 func newKeysCmd() *cobra.Command {
 	keys := &cobra.Command{Use: "keys", Short: "Manage ratification signing keys"}
+	keys.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	var signer, login, comment, repoDir string
 	add := &cobra.Command{
 		Use:   "add --signer 1password|mac|file:<pubkey> --as <login> [--key-comment <substr>]",
@@ -210,10 +211,10 @@ func newKeysCmd() *cobra.Command {
 			}
 			line, err := resolveKey(signer, comment)
 			if err != nil {
-				return usageErr(cmd, err)
+				return fail(cmd, err)
 			}
 			if err := AddKey(repoDir, login, line); err != nil {
-				return usageErr(cmd, err)
+				return fail(cmd, err)
 			}
 			typ := strings.Fields(line)[0]
 			fmt.Fprintf(cmd.OutOrStdout(), "added %s key for %s to .factory/allowed_signers\n", typ, login)

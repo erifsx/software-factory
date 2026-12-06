@@ -46,8 +46,7 @@ func repoDir(t *testing.T, co string, signers string) string {
 func healthy(t *testing.T) (Env, *config.Config) {
 	root := repoDir(t, codeowners, "# c\n"+keyLine+keyLine)
 	gh := github.NewFake()
-	gh.PrivateRepos["a/b"] = true
-	gh.Protected["a/b@main"] = true
+	gh.Required["a/b@main"] = []string{"ci", "factory/frame"}
 	return Env{
 		LookPath: func(n string) (string, error) { return "/bin/" + n, nil },
 		Run: func(name string, args ...string) (string, error) {
@@ -234,22 +233,35 @@ func TestConfigAndFrame(t *testing.T) {
 }
 
 func TestEnforcement(t *testing.T) {
+	const advisory = "advisory mode: factory/frame is not a required check here; you are the enforcer"
 	for name, tc := range map[string]struct {
 		setup  func(*github.Fake)
 		noGH   bool
 		want   Status
 		detail string
+		// askDefault leaves Env.Branch empty, so doctor asks for the default branch.
+		askDefault bool
 	}{
-		"private unprotected": {func(f *github.Fake) { f.Protected["a/b@main"] = false }, false, Warn, "advisory mode: required checks can't block merges here; you are the enforcer"},
-		"unknown": {func(f *github.Fake) { f.Err["BranchProtected"] = fmt.Errorf("x: %w", github.ErrProtectionUnknown) }, false, Warn,
-			"you are the enforcer (protection not readable or not available on this plan)"},
-		"protected": {func(f *github.Fake) {}, false, OK, "enforced"},
-		"public":    {func(f *github.Fake) { f.PrivateRepos["a/b"] = false; f.Protected["a/b@main"] = false }, false, OK, "enforced"},
-		"api error": {func(f *github.Fake) { f.Err["RepoPrivate"] = errors.New("boom") }, false, Warn, "could not determine enforcement mode: boom"},
-		"no github": {nil, true, Warn, "skipped: no GitHub access"},
+		"no required checks": {setup: func(f *github.Fake) { delete(f.Required, "a/b@main") }, want: Warn, detail: advisory},
+		// Requiring some checks is not enough: factory/frame must be one of them.
+		"frame not required": {setup: func(f *github.Fake) { f.Required["a/b@main"] = []string{"ci", "ci-frame-tripwire"} }, want: Warn, detail: advisory},
+		"unknown": {setup: func(f *github.Fake) { f.Err["RequiredChecks"] = fmt.Errorf("x: %w", github.ErrProtectionUnknown) }, want: Warn,
+			detail: advisory + " (protection not readable or not available on this plan)"},
+		"enforced": {setup: func(f *github.Fake) {}, want: OK, detail: "enforced"},
+		"default branch": {setup: func(f *github.Fake) {
+			f.DefaultBr["a/b"] = "trunk"
+			f.Required["a/b@trunk"] = []string{"factory/frame"}
+			delete(f.Required, "a/b@main")
+		}, want: OK, detail: "enforced", askDefault: true},
+		"api error":            {setup: func(f *github.Fake) { f.Err["RequiredChecks"] = errors.New("boom") }, want: Warn, detail: "could not determine enforcement mode: boom"},
+		"default branch error": {setup: func(f *github.Fake) { f.Err["DefaultBranch"] = errors.New("boom") }, want: Warn, detail: "could not determine enforcement mode: boom", askDefault: true},
+		"no github":            {noGH: true, want: Warn, detail: "skipped: no GitHub access"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env, cfg := healthy(t)
+			if tc.askDefault {
+				env.Branch = ""
+			}
 			if tc.noGH {
 				env.GH = nil
 			} else {

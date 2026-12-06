@@ -185,10 +185,10 @@ func TestGHESRequestsUseAPIBase(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "token tok" {
 			t.Errorf("authorization %q", got)
 		}
-		fmt.Fprint(w, `{"private":true}`)
+		fmt.Fprint(w, `{"default_branch":"trunk"}`)
 	})
-	if p, err := c.RepoPrivate("acme/widgets"); err != nil || !p {
-		t.Fatalf("got %v %v", p, err)
+	if b, err := c.DefaultBranch("acme/widgets"); err != nil || b != "trunk" {
+		t.Fatalf("got %v %v", b, err)
 	}
 }
 
@@ -390,16 +390,24 @@ func protectionServer(t *testing.T, rules, classic string, classicStatus int) *r
 	})
 }
 
-func TestBranchProtected(t *testing.T) {
+func TestRequiredChecks(t *testing.T) {
+	const rsc = `{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,` +
+		`"required_status_checks":[{"context":"factory/frame","integration_id":15368},{"context":"ci"}]}}`
 	for name, tc := range map[string]struct {
 		rules, classic string
 		status         int
-		want, wantErr  bool
+		want           []string
+		wantErr        bool
 		unknown        bool
 	}{
-		"ruleset":        {rules: `[{"type":"pull_request"},{"type":"required_status_checks"}]`, status: 404, want: true},
+		"ruleset":        {rules: `[{"type":"pull_request"},` + rsc + `]`, status: 404, want: []string{"ci", "factory/frame"}},
 		"ruleset no rsc": {rules: `[{"type":"pull_request"}]`, status: 404},
-		"classic":        {classic: `{"required_status_checks":{"contexts":["factory/frame"]}}`, status: 200, want: true},
+		"classic contexts": {classic: `{"required_status_checks":{"contexts":["factory/frame"]}}`, status: 200,
+			want: []string{"factory/frame"}},
+		"classic checks": {classic: `{"required_status_checks":{"contexts":[],"checks":[{"context":"ci","app_id":15368}]}}`, status: 200,
+			want: []string{"ci"}},
+		"both merged": {rules: `[` + rsc + `]`, classic: `{"required_status_checks":{"contexts":["ci","ci-frame-tripwire"]}}`, status: 200,
+			want: []string{"ci", "ci-frame-tripwire", "factory/frame"}},
 		"classic no rsc": {classic: `{"required_pull_request_reviews":{}}`, status: 200},
 		"classic null":   {classic: `{"required_status_checks":null}`, status: 200},
 		"both 404":       {status: 404},
@@ -407,9 +415,9 @@ func TestBranchProtected(t *testing.T) {
 		"classic 403":    {status: 403, wantErr: true, unknown: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := protectionServer(t, tc.rules, tc.classic, tc.status).BranchProtected("acme/widgets", "main")
-			if (err != nil) != tc.wantErr || got != tc.want {
-				t.Fatalf("got %v, %v", got, err)
+			got, err := protectionServer(t, tc.rules, tc.classic, tc.status).RequiredChecks("acme/widgets", "main")
+			if (err != nil) != tc.wantErr || !reflect.DeepEqual(got, tc.want) && len(got)+len(tc.want) > 0 {
+				t.Fatalf("got %v, %v; want %v", got, err, tc.want)
 			}
 			if errors.Is(err, ErrProtectionUnknown) != tc.unknown {
 				t.Fatalf("ErrProtectionUnknown = %v, want %v (%v)", !tc.unknown, tc.unknown, err)
@@ -418,26 +426,32 @@ func TestBranchProtected(t *testing.T) {
 	}
 }
 
-func TestBranchProtectedRulesForbidden(t *testing.T) {
+// Rules are paginated: a required check on a later page still counts.
+func TestRequiredChecksPaginatesRules(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/acme/widgets/rules/branches/main" && r.URL.Query().Get("page") == "":
+			w.Header().Set("Link", `<https://api.github.com/repos/acme/widgets/rules/branches/main?per_page=100&page=2>; rel="next"`)
+			fmt.Fprint(w, `[{"type":"pull_request"}]`)
+		case r.URL.Path == "/repos/acme/widgets/rules/branches/main":
+			fmt.Fprint(w, `[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"factory/frame"}]}}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	got, err := c.RequiredChecks("acme/widgets", "main")
+	if err != nil || !reflect.DeepEqual(got, []string{"factory/frame"}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestRequiredChecksRulesForbidden(t *testing.T) {
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		fmt.Fprint(w, `{"message":"x"}`)
 	})
-	if _, err := c.BranchProtected("acme/widgets", "main"); !errors.Is(err, ErrProtectionUnknown) {
+	if _, err := c.RequiredChecks("acme/widgets", "main"); !errors.Is(err, ErrProtectionUnknown) {
 		t.Fatalf("got %v", err)
-	}
-}
-
-func TestRepoPrivate(t *testing.T) {
-	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/acme/widgets" {
-			http.NotFound(w, r)
-			return
-		}
-		fmt.Fprint(w, `{"private":true}`)
-	})
-	if p, err := c.RepoPrivate("acme/widgets"); err != nil || !p {
-		t.Fatalf("got %v, %v", p, err)
 	}
 }
 

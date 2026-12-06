@@ -69,5 +69,6 @@ func newDoctorCmd() *cobra.Command {
 	}
 	c.Flags().StringVar(&repoFlag, "repo", "", "repository owner/name (default: $GITHUB_REPOSITORY or the origin remote of --repo-dir)")
 	c.Flags().StringVar(&repoDir, "repo-dir", "", "repository directory (default: current directory)")
+	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	return c
 }
