@@ -206,3 +206,16 @@ func (f *Frame) Patterns() []string {
 	}
 	return out
 }
+
+// Union returns a new Frame covering every path covered by any non-nil input.
+// Entries keep the order of the arguments, so Owners resolves with the last
+// argument taking precedence. The inputs are not modified.
+func Union(frames ...*Frame) *Frame {
+	u := &Frame{}
+	for _, f := range frames {
+		if f != nil {
+			u.entries = append(u.entries, f.entries...)
+		}
+	}
+	return u
+}

@@ -10,12 +10,14 @@ import (
 // NewRoot builds the root factory command writing to out.
 func NewRoot(out io.Writer) *cobra.Command {
 	root := &cobra.Command{
-		Use:          "factory",
-		Short:        "AI software factory",
-		SilenceUsage: true,
+		Use:           "factory",
+		Short:         "AI software factory",
+		SilenceUsage:  true,
+		SilenceErrors: true,
 	}
 	root.SetOut(out)
 	root.SetErr(out)
 	root.AddCommand(newVersionCmd())
+	root.AddCommand(newFrameCmd())
 	return root
 }
