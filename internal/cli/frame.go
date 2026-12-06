@@ -318,14 +318,10 @@ func lazyOrigin(dir string) func() string {
 }
 
 // resolveHost picks the GitHub instance: see ghhost.Resolve, with the global
-// --host flag. The origin remote is read only when nothing else names a host.
+// --host flag.
 func resolveHost(cmd *cobra.Command, origin func() string) (ghhost.Host, error) {
 	flag, _ := cmd.Flags().GetString("host")
-	remote := ""
-	if flag == "" && os.Getenv("GH_HOST") == "" && os.Getenv("GITHUB_SERVER_URL") == "" {
-		remote = origin()
-	}
-	return ghhost.Resolve(flag, os.Getenv, remote)
+	return ghhost.Resolve(flag, os.Getenv, origin)
 }
 
 // resolveRepo picks the repo from --repo, $GITHUB_REPOSITORY, or the origin remote.

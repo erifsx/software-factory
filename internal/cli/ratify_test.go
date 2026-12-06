@@ -439,7 +439,7 @@ func TestRatifyListLinkUsesHost(t *testing.T) {
 	if !strings.Contains(out, "https://ghes.corp.example/acme/widgets/pull/7/files") || strings.Contains(out, "github.com") {
 		t.Fatalf("link:\n%s", out)
 	}
-	if *got != ghhost.ForHost("ghes.corp.example") {
+	if got.Web != "ghes.corp.example" || got.APIBase != "https://ghes.corp.example/api/v3/" || got.Source != ghhost.SourceFlag {
 		t.Fatalf("client host %+v", *got)
 	}
 }
@@ -452,7 +452,7 @@ func TestHostFromEnvAndBadHost(t *testing.T) {
 	if code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo); code != 0 || !strings.Contains(out, "https://ghes.corp.example/acme/widgets/pull/7/files") {
 		t.Fatalf("exit %d: %s%s", code, out, errOut)
 	}
-	if *got != (ghhost.Host{Web: "ghes.corp.example", APIBase: "https://ghes.corp.example/api/v3/"}) {
+	if *got != (ghhost.Host{Web: "ghes.corp.example", APIBase: "https://ghes.corp.example/api/v3/", Source: ghhost.SourceServerURL}) {
 		t.Fatalf("client host %+v", *got)
 	}
 	if code, _, errOut := runFactory(t, "--host", "https://x", "frame", "ratify", "7", "--repo", tRepo); code != exitConfig || !strings.Contains(errOut, "invalid GitHub host") {
@@ -608,5 +608,18 @@ func TestVerifyFinalCheckRunErrorExits3(t *testing.T) {
 	code, out := runVerify(t)
 	if code != 3 || !strings.Contains(out, "creating the factory/frame check run failed: api down") {
 		t.Fatalf("exit %d: %s", code, out)
+	}
+}
+
+func TestUnparseableOriginNeedsHost(t *testing.T) {
+	f := newFakePR(t, "")
+	got := useFake(t, f)
+	t.Chdir(gitRepo(t, "/srv/git/widgets.git"))
+	code, _, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo)
+	if code != exitConfig || !strings.Contains(errOut, `cannot determine the GitHub host from origin "/srv/git/widgets.git": pass --host`) || got.Web != "" {
+		t.Fatalf("exit %d, host %+v: %s", code, *got, errOut)
+	}
+	if code, out, errOut := runFactory(t, "--host", "ghes.corp.example", "frame", "ratify", "7", "--repo", tRepo); code != 0 {
+		t.Fatalf("with --host: exit %d: %s%s", code, out, errOut)
 	}
 }

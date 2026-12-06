@@ -116,13 +116,18 @@ type restClient struct {
 	trees map[string][]treeEntry
 }
 
-// NewClient builds a REST client for host. The token comes from
-// $GITHUB_TOKEN, else $GH_TOKEN, else (for hosts other than github.com)
-// $GH_ENTERPRISE_TOKEN or $GITHUB_ENTERPRISE_TOKEN, else
-// `gh auth token --hostname <host>`. $FACTORY_ORG_TOKEN, if set, is used only
-// for team membership lookups (it needs read:org), so check runs are still
+// NewClient builds a REST client for host. Tokens are scoped to the kind of
+// host, as gh does, so a token for one instance never goes to another:
+//   - github.com and *.ghe.com: $GITHUB_TOKEN, else $GH_TOKEN;
+//   - GitHub Enterprise Server: $GH_ENTERPRISE_TOKEN, else
+//     $GITHUB_ENTERPRISE_TOKEN; $GITHUB_TOKEN first only inside GitHub Actions
+//     when the host came from $GITHUB_SERVER_URL (the run's own server);
+//
+// else `gh auth token --hostname <host>`. $FACTORY_ORG_TOKEN, if set, is used
+// only for team membership lookups (it needs read:org), so check runs are still
 // created with the main token: in Actions, the GitHub App token, since
-// personal tokens cannot create check runs.
+// personal tokens cannot create check runs. On Enterprise Server it is used
+// only under the same Actions condition as $GITHUB_TOKEN.
 func NewClient(host ghhost.Host) (Client, error) {
 	tok, err := token(host, os.Getenv, func(h string) (string, error) {
 		out, err := exec.Command("gh", "auth", "token", "--hostname", h).Output()
@@ -131,15 +136,24 @@ func NewClient(host ghhost.Host) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newClient(host, tok, strings.TrimSpace(os.Getenv("FACTORY_ORG_TOKEN")), nil)
+	return newClient(host, tok, orgToken(host, os.Getenv), nil)
+}
+
+// tokenVars lists the environment variables that may hold host's token, in order.
+func tokenVars(host ghhost.Host, env func(string) string) []string {
+	if !host.IsServer() {
+		return []string{"GITHUB_TOKEN", "GH_TOKEN"}
+	}
+	vars := []string{"GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+	if host.InActions(env) {
+		vars = append([]string{"GITHUB_TOKEN"}, vars...)
+	}
+	return vars
 }
 
 // token finds the token for host; ghAuth runs `gh auth token --hostname`.
 func token(host ghhost.Host, env func(string) string, ghAuth func(host string) (string, error)) (string, error) {
-	vars := []string{"GITHUB_TOKEN", "GH_TOKEN"}
-	if host.Web != ghhost.DefaultWeb {
-		vars = append(vars, "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
-	}
+	vars := tokenVars(host, env)
 	for _, v := range vars {
 		if t := strings.TrimSpace(env(v)); t != "" {
 			return t, nil
@@ -150,6 +164,14 @@ func token(host ghhost.Host, env func(string) string, ghAuth func(host string) (
 		return t, nil
 	}
 	return "", fmt.Errorf("no GitHub token for %s: set %s, or run `gh auth login --hostname %s`", host.Web, strings.Join(vars, " or "), host.Web)
+}
+
+// orgToken returns $FACTORY_ORG_TOKEN when it may be sent to host.
+func orgToken(host ghhost.Host, env func(string) string) string {
+	if host.IsServer() && !host.InActions(env) {
+		return ""
+	}
+	return strings.TrimSpace(env("FACTORY_ORG_TOKEN"))
 }
 
 // newClient builds a client for host using tok, and orgTok for team lookups

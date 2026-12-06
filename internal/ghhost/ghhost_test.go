@@ -57,6 +57,21 @@ func TestWebURL(t *testing.T) {
 
 func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
+func originOf(s string) func() string { return func() string { return s } }
+
+func withSource(h Host, src string) Host { h.Source = src; return h }
+
+func TestParseHostAliases(t *testing.T) {
+	for _, in := range []string{"www.github.com", "API.github.com"} {
+		if h, err := ParseHost(in); err != nil || h != "github.com" {
+			t.Errorf("%q: got %q %v", in, h, err)
+		}
+	}
+	if h, err := Resolve("api.github.com", envOf(nil), originOf("")); err != nil || h != withSource(ForHost("github.com"), SourceFlag) {
+		t.Errorf("--host api.github.com: %+v %v", h, err)
+	}
+}
+
 func TestResolvePrecedence(t *testing.T) {
 	const remote = "git@remote.example:acme/w.git"
 	all := map[string]string{
@@ -64,49 +79,81 @@ func TestResolvePrecedence(t *testing.T) {
 		"GITHUB_SERVER_URL": "https://server.example",
 		"GITHUB_API_URL":    "https://server.example/custom/api",
 	}
-	for name, tc := range []struct {
+	for i, tc := range []struct {
 		flag   string
 		env    map[string]string
 		remote string
 		want   Host
 	}{
-		{"flag.example", all, remote, ForHost("flag.example")},
-		{"", all, remote, ForHost("envhost.example")},
-		{"", map[string]string{"GITHUB_SERVER_URL": "https://Server.example/"}, remote, ForHost("server.example")},
+		{"flag.example", all, remote, withSource(ForHost("flag.example"), SourceFlag)},
+		{"", all, remote, withSource(ForHost("envhost.example"), SourceGHHost)},
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://Server.example/"}, remote, withSource(ForHost("server.example"), SourceServerURL)},
 		{"", map[string]string{"GITHUB_SERVER_URL": "https://server.example", "GITHUB_API_URL": "https://server.example/custom/api"}, remote,
-			Host{Web: "server.example", APIBase: "https://server.example/custom/api/"}},
+			Host{Web: "server.example", APIBase: "https://server.example/custom/api/", Source: SourceServerURL}},
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://server.example", "GITHUB_API_URL": "https://api.server.example"}, remote,
+			Host{Web: "server.example", APIBase: "https://api.server.example/", Source: SourceServerURL}},
 		{"", map[string]string{"GITHUB_SERVER_URL": "https://github.com", "GITHUB_API_URL": "https://api.github.com"}, "",
-			Host{Web: "github.com", APIBase: "https://api.github.com/"}},
+			Host{Web: "github.com", APIBase: "https://api.github.com/", Source: SourceServerURL}},
+		// GITHUB_API_URL on another host is ignored.
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://server.example", "GITHUB_API_URL": "https://evil.example/api/v3"}, remote,
+			withSource(ForHost("server.example"), SourceServerURL)},
 		// GITHUB_API_URL is ignored unless the host came from GITHUB_SERVER_URL.
-		{"", map[string]string{"GH_HOST": "envhost.example", "GITHUB_API_URL": "https://evil.example/api"}, remote, ForHost("envhost.example")},
-		{"", map[string]string{"GITHUB_API_URL": "https://evil.example/api"}, remote, ForHost("remote.example")},
-		{"", nil, "https://ghes.corp.example:8443/acme/w.git", ForHost("ghes.corp.example:8443")},
-		{"", nil, "ssh://git@ghes.corp.example:2222/acme/w.git", ForHost("ghes.corp.example")},
-		{"", nil, "", ForHost("github.com")},
-		{"", nil, "/some/local/path", ForHost("github.com")},
+		{"", map[string]string{"GH_HOST": "envhost.example", "GITHUB_API_URL": "https://envhost.example/api"}, remote, withSource(ForHost("envhost.example"), SourceGHHost)},
+		{"", map[string]string{"GITHUB_API_URL": "https://remote.example/api"}, remote, withSource(ForHost("remote.example"), SourceOrigin)},
+		{"", nil, "https://ghes.corp.example:8443/acme/w.git", withSource(ForHost("ghes.corp.example:8443"), SourceOrigin)},
+		{"", nil, "ssh://git@ghes.corp.example:2222/acme/w.git", withSource(ForHost("ghes.corp.example"), SourceOrigin)},
+		{"", nil, "", withSource(ForHost("github.com"), SourceDefault)},
 	} {
-		got, err := Resolve(tc.flag, envOf(tc.env), tc.remote)
+		got, err := Resolve(tc.flag, envOf(tc.env), originOf(tc.remote))
 		if err != nil || got != tc.want {
-			t.Errorf("case %d: got %+v, %v; want %+v", name, got, err, tc.want)
+			t.Errorf("case %d: got %+v, %v; want %+v", i, got, err, tc.want)
 		}
+	}
+}
+
+func TestResolveReadsOriginOnlyWhenNeeded(t *testing.T) {
+	called := false
+	origin := func() string { called = true; return "" }
+	if _, err := Resolve("", envOf(map[string]string{"GITHUB_SERVER_URL": "https://x.example"}), origin); err != nil || called {
+		t.Fatalf("err %v, origin read %v", err, called)
 	}
 }
 
 func TestResolveErrors(t *testing.T) {
 	for _, tc := range []struct {
-		flag string
-		env  map[string]string
+		flag   string
+		env    map[string]string
+		remote string
 	}{
-		{"https://x", nil},
-		{"", map[string]string{"GH_HOST": "x/y"}},
-		{"", map[string]string{"GITHUB_SERVER_URL": "ftp://x"}},
-		{"", map[string]string{"GITHUB_SERVER_URL": "https://x/path"}},
-		{"", map[string]string{"GITHUB_SERVER_URL": "https://x", "GITHUB_API_URL": "x/api"}},
-		{"", map[string]string{"GITHUB_SERVER_URL": "https://x", "GITHUB_API_URL": "https://x/api?q=1"}},
+		{"https://x", nil, ""},
+		{"", map[string]string{"GH_HOST": "x/y"}, ""},
+		{"", map[string]string{"GITHUB_SERVER_URL": "ftp://x"}, ""},
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://x/path"}, ""},
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://x", "GITHUB_API_URL": "x/api"}, ""},
+		{"", map[string]string{"GITHUB_SERVER_URL": "https://x", "GITHUB_API_URL": "https://x/api?q=1"}, ""},
+		{"", nil, "/some/local/path"},
+		{"", nil, "file:///some/local/path"},
 	} {
-		if got, err := Resolve(tc.flag, envOf(tc.env), ""); err == nil {
-			t.Errorf("%q %v: want error, got %+v", tc.flag, tc.env, got)
+		if got, err := Resolve(tc.flag, envOf(tc.env), originOf(tc.remote)); err == nil {
+			t.Errorf("%q %v %q: want error, got %+v", tc.flag, tc.env, tc.remote, got)
 		}
+	}
+	_, err := Resolve("", envOf(nil), originOf("/some/local/path\n"))
+	if err == nil || err.Error() != `cannot determine the GitHub host from origin "/some/local/path": pass --host` {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestInActions(t *testing.T) {
+	srv := withSource(ForHost("ghes.corp"), SourceServerURL)
+	if !srv.InActions(envOf(map[string]string{"GITHUB_ACTIONS": "true"})) {
+		t.Error("server URL host in Actions")
+	}
+	if srv.InActions(envOf(nil)) {
+		t.Error("outside Actions")
+	}
+	if withSource(ForHost("ghes.corp"), SourceOrigin).InActions(envOf(map[string]string{"GITHUB_ACTIONS": "true"})) {
+		t.Error("origin host in Actions")
 	}
 }
 

@@ -193,24 +193,33 @@ func TestGHESRequestsUseAPIBase(t *testing.T) {
 }
 
 func TestToken(t *testing.T) {
+	actions := map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_TOKEN": "a", "GH_ENTERPRISE_TOKEN": "e"}
 	for name, tc := range map[string]struct {
-		host    string
+		host    ghhost.Host
 		env     map[string]string
 		gh      string
 		want    string
 		wantArg string
 	}{
-		"github token":       {"github.com", map[string]string{"GITHUB_TOKEN": "a", "GH_TOKEN": "b"}, "c", "a", ""},
-		"gh token":           {"github.com", map[string]string{"GH_TOKEN": "b", "GH_ENTERPRISE_TOKEN": "e"}, "c", "b", ""},
-		"enterprise ignored": {"github.com", map[string]string{"GH_ENTERPRISE_TOKEN": "e"}, "c", "c", "github.com"},
-		"ghes github token":  {"ghes.corp", map[string]string{"GITHUB_TOKEN": "a", "GH_ENTERPRISE_TOKEN": "e"}, "c", "a", ""},
-		"gh enterprise":      {"ghes.corp", map[string]string{"GH_ENTERPRISE_TOKEN": "e", "GITHUB_ENTERPRISE_TOKEN": "f"}, "c", "e", ""},
-		"github enterprise":  {"ghes.corp", map[string]string{"GITHUB_ENTERPRISE_TOKEN": "f"}, "c", "f", ""},
-		"gh auth for ghes":   {"ghes.corp:8443", nil, "c\n", "c", "ghes.corp:8443"},
-		"none":               {"ghes.corp", nil, "", "", "ghes.corp"},
+		"github token":         {ghhost.ForHost("github.com"), map[string]string{"GITHUB_TOKEN": "a", "GH_TOKEN": "b"}, "c", "a", ""},
+		"gh token":             {ghhost.ForHost("github.com"), map[string]string{"GH_TOKEN": "b", "GH_ENTERPRISE_TOKEN": "e"}, "c", "b", ""},
+		"enterprise ignored":   {ghhost.ForHost("github.com"), map[string]string{"GH_ENTERPRISE_TOKEN": "e"}, "c", "c", "github.com"},
+		"ghe.com github token": {ghhost.ForHost("acme.ghe.com"), map[string]string{"GITHUB_TOKEN": "a"}, "c", "a", ""},
+		"ghe.com no ent vars":  {ghhost.ForHost("acme.ghe.com"), map[string]string{"GH_ENTERPRISE_TOKEN": "e"}, "c", "c", "acme.ghe.com"},
+		"ghes ignores github token": {ghhost.ForHost("ghes.corp"), map[string]string{"GITHUB_TOKEN": "a", "GH_TOKEN": "b", "GH_ENTERPRISE_TOKEN": "e"},
+			"c", "e", ""},
+		"ghes github token only via gh": {ghhost.ForHost("ghes.corp"), map[string]string{"GITHUB_TOKEN": "a", "GH_TOKEN": "b"}, "c", "c", "ghes.corp"},
+		"github enterprise":             {ghhost.ForHost("ghes.corp"), map[string]string{"GITHUB_ENTERPRISE_TOKEN": "f"}, "c", "f", ""},
+		"gh auth for ghes":              {ghhost.ForHost("ghes.corp:8443"), nil, "c\n", "c", "ghes.corp:8443"},
+		"none":                          {ghhost.ForHost("ghes.corp"), map[string]string{"GITHUB_TOKEN": "a"}, "", "", "ghes.corp"},
+		"actions server url":            {ghhost.Host{Web: "ghes.corp", APIBase: "https://ghes.corp/api/v3/", Source: ghhost.SourceServerURL}, actions, "c", "a", ""},
+		"actions but host from origin": {ghhost.Host{Web: "ghes.corp", APIBase: "https://ghes.corp/api/v3/", Source: ghhost.SourceOrigin},
+			map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_TOKEN": "a"}, "", "", "ghes.corp"},
+		"gitlab origin": {ghhost.Host{Web: "gitlab.com", APIBase: "https://gitlab.com/api/v3/", Source: ghhost.SourceOrigin},
+			map[string]string{"GITHUB_ACTIONS": "true", "GITHUB_TOKEN": "a", "GH_TOKEN": "b"}, "", "", "gitlab.com"},
 	} {
 		var hostArg string
-		got, err := token(ghhost.ForHost(tc.host), func(k string) string { return tc.env[k] }, func(h string) (string, error) {
+		got, err := token(tc.host, func(k string) string { return tc.env[k] }, func(h string) (string, error) {
 			hostArg = h
 			if tc.gh == "" {
 				return "", errors.New("not logged in")
@@ -219,6 +228,25 @@ func TestToken(t *testing.T) {
 		})
 		if got != tc.want || hostArg != tc.wantArg || (tc.want == "") != (err != nil) {
 			t.Errorf("%s: got %q %v (gh --hostname %q)", name, got, err, hostArg)
+		}
+	}
+}
+
+func TestOrgTokenScoping(t *testing.T) {
+	inActions := map[string]string{"GITHUB_ACTIONS": "true", "FACTORY_ORG_TOKEN": "o"}
+	srv := ghhost.Host{Web: "ghes.corp", APIBase: "https://ghes.corp/api/v3/", Source: ghhost.SourceServerURL}
+	for name, tc := range map[string]struct {
+		host ghhost.Host
+		env  map[string]string
+		want string
+	}{
+		"github.com":          {ghhost.ForHost("github.com"), map[string]string{"FACTORY_ORG_TOKEN": "o"}, "o"},
+		"ghes outside":        {ghhost.ForHost("ghes.corp"), map[string]string{"FACTORY_ORG_TOKEN": "o"}, ""},
+		"ghes actions":        {srv, inActions, "o"},
+		"ghes actions origin": {ghhost.Host{Web: "ghes.corp", Source: ghhost.SourceOrigin}, inActions, ""},
+	} {
+		if got := orgToken(tc.host, func(k string) string { return tc.env[k] }); got != tc.want {
+			t.Errorf("%s: got %q", name, got)
 		}
 	}
 }
