@@ -38,6 +38,12 @@ type PR struct {
 	Merged bool
 }
 
+// Comment is a PR (issue) comment. Author is the login of the user who
+// posted it, as GitHub reports it: unlike anything in Body, it cannot be forged.
+type Comment struct {
+	Author, Body string
+}
+
 // Client is the GitHub API surface used by the factory. Repos are "owner/name".
 type Client interface {
 	PR(repo string, n int) (PR, error)
@@ -62,7 +68,8 @@ type Client interface {
 	Entry(repo, ref, path string) (id string, ok bool, err error)
 	// FileAt returns the content of path at ref; ok is false if it does not exist.
 	FileAt(repo, ref, path string) ([]byte, bool, error)
-	Comments(repo string, n int) ([]string, error)
+	// Comments lists the PR's issue comments, oldest first, with their authors.
+	Comments(repo string, n int) ([]Comment, error)
 	Comment(repo string, n int, body string) error
 	// CreateCheckRun creates a completed check run on sha. conclusion is
 	// success or failure. Only GitHub Apps (such as Actions' GITHUB_TOKEN) can
@@ -452,20 +459,23 @@ func (c *restClient) FileAt(repo, ref, path string) ([]byte, bool, error) {
 	return b, true, nil
 }
 
-func (c *restClient) Comments(repo string, n int) ([]string, error) {
+func (c *restClient) Comments(repo string, n int) ([]Comment, error) {
 	rp, err := repoPath(repo)
 	if err != nil {
 		return nil, err
 	}
 	cs, err := getAll[struct {
 		Body string `json:"body"`
+		User struct {
+			Login string `json:"login"`
+		} `json:"user"`
 	}](c.api, fmt.Sprintf("%s/issues/%d/comments?per_page=100", rp, n))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, len(cs))
+	out := make([]Comment, len(cs))
 	for i, cm := range cs {
-		out[i] = cm.Body
+		out[i] = Comment{Author: cm.User.Login, Body: cm.Body}
 	}
 	return out, nil
 }

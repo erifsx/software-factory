@@ -26,7 +26,8 @@ type Fake struct {
 	Diffs      map[string][]gitdiff.Change
 	Contents   map[string][]byte
 	Modes      map[string]string // "<mode> <type>"; default "100644 blob"
-	PRComments map[string][]string
+	PRComments map[string][]Comment
+	Login      string // author of comments posted through Comment
 	Labels     map[string][]string
 	Teams      map[string][]string
 	Commits    map[string][]string // compare key -> commit SHAs
@@ -49,7 +50,7 @@ func NewFake() *Fake {
 		Diffs:      map[string][]gitdiff.Change{},
 		Contents:   map[string][]byte{},
 		Modes:      map[string]string{},
-		PRComments: map[string][]string{},
+		PRComments: map[string][]Comment{},
 		Labels:     map[string][]string{},
 		Teams:      map[string][]string{},
 		Commits:    map[string][]string{},
@@ -154,7 +155,12 @@ func (f *Fake) FileAt(repo, ref, path string) ([]byte, bool, error) {
 	return slices.Clone(b), ok, nil
 }
 
-func (f *Fake) Comments(repo string, n int) ([]string, error) {
+// AddComment adds a comment by author to PR n without recording a call.
+func (f *Fake) AddComment(repo string, n int, author, body string) {
+	f.PRComments[Key(repo, n)] = append(f.PRComments[Key(repo, n)], Comment{Author: author, Body: body})
+}
+
+func (f *Fake) Comments(repo string, n int) ([]Comment, error) {
 	if err := f.call("Comments"); err != nil {
 		return nil, err
 	}
@@ -166,7 +172,7 @@ func (f *Fake) Comment(repo string, n int, body string) error {
 		return err
 	}
 	f.Posted = append(f.Posted, body)
-	f.PRComments[Key(repo, n)] = append(f.PRComments[Key(repo, n)], body)
+	f.AddComment(repo, n, f.Login, body)
 	return nil
 }
 

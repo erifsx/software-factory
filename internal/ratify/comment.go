@@ -24,6 +24,14 @@ type Ratification struct {
 	Principal string
 	Payload   Payload
 	Sig       []byte
+	// Author is the GitHub login that posted the comment carrying it. Evaluate
+	// counts a ratification only when Author is its Principal.
+	Author string
+}
+
+// Comment is a PR comment body and the login of its author.
+type Comment struct {
+	Author, Body string
 }
 
 type wireFile struct {
@@ -56,11 +64,12 @@ func FormatComment(r Ratification) (string, error) {
 		endMarker + "\n", nil
 }
 
-// ParseComments extracts ratifications from comment bodies. Malformed blocks
-// and oversized bodies are skipped silently.
-func ParseComments(bodies []string) []Ratification {
+// ParseComments extracts ratifications from comments, each tagged with its
+// comment's author. Malformed blocks and oversized bodies are skipped silently.
+func ParseComments(comments []Comment) []Ratification {
 	var out []Ratification
-	for _, body := range bodies {
+	for _, c := range comments {
+		body := c.Body
 		if len(body) > maxBodyBytes {
 			continue
 		}
@@ -78,6 +87,7 @@ func ParseComments(bodies []string) []Ratification {
 			inner := rest[:j]
 			body = rest[j+len(endMarker):]
 			if r, ok := parseBlock(inner); ok {
+				r.Author = c.Author
 				out = append(out, r)
 			}
 		}

@@ -435,7 +435,9 @@ func newFrameRatifyCmd() *cobra.Command {
 		Short: "List a PR's frame changes and their code, or sign them with --sign",
 		Long: "List a PR's frame changes, their owners and the ratification code.\n" +
 			"With --sign <code> --signer 1password|mac|file:<path> --as <login>, sign the\n" +
-			"changes and post the signature as a PR comment. Exit 3 on errors.",
+			"changes and post the signature as a PR comment. Post it with your own GitHub\n" +
+			"account (the one named by --as): a ratification in a comment by anyone else is\n" +
+			"ignored. Exit 3 on errors.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return usageErr(cmd, errors.New("want exactly one PR number"))
@@ -560,11 +562,15 @@ func evaluatePR(c github.Client, repo string, n int, pf prFrame) (ratify.Status,
 	if err != nil {
 		return ratify.Status{}, err
 	}
-	bodies, err := c.Comments(repo, n)
+	comments, err := c.Comments(repo, n)
 	if err != nil {
 		return ratify.Status{}, err
 	}
-	return ratify.Evaluate(pf.base, pf.payload, ratify.ParseComments(bodies), allowed, teamResolver{c})
+	cs := make([]ratify.Comment, len(comments))
+	for i, cm := range comments {
+		cs[i] = ratify.Comment{Author: cm.Author, Body: cm.Body}
+	}
+	return ratify.Evaluate(pf.base, pf.payload, ratify.ParseComments(cs), allowed, teamResolver{c})
 }
 
 // verdict turns evaluatePR into a check run conclusion. The summary is the

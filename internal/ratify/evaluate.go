@@ -24,9 +24,11 @@ type Status struct {
 }
 
 // Evaluate reports which paths in current.Files are covered by a valid owner
-// signature. Callers pass only frame paths. Nothing taken from a comment is
-// trusted: a ratification counts only if its payload is byte-identical to
-// current and its signature verifies over current's canonical bytes.
+// signature. Callers pass only frame paths. Nothing taken from a comment body
+// is trusted: a ratification counts only if it was posted by its principal
+// (Author, case-insensitively), its payload is byte-identical to current and
+// its signature verifies over current's canonical bytes. The author check
+// comes first, so comments by other users never use up the verify budget.
 func Evaluate(f *frame.Frame, current Payload, rs []Ratification, allowedSigners []byte, teams TeamResolver) (Status, error) {
 	cc, err := current.Canonical()
 	if err != nil {
@@ -82,6 +84,9 @@ func Evaluate(f *frame.Frame, current Payload, rs []Ratification, allowedSigners
 	tried := map[string]bool{}
 	verifyCalls := 0
 	for _, r := range rs {
+		if !strings.EqualFold(r.Author, r.Principal) {
+			continue
+		}
 		if !principalRE.MatchString(r.Principal) || verified[r.Principal] {
 			continue
 		}

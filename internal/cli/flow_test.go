@@ -11,6 +11,7 @@ import (
 func TestFrameFlowHappyPath(t *testing.T) {
 	k := genKeys(t)
 	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	f.Login = "alice" // the signer posts with their own GitHub account
 	useFake(t, f)
 
 	// Before ratification the PR is unsigned.

@@ -45,7 +45,16 @@ func signAs(t *testing.T, key, principal string, p Payload) Ratification {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Ratification{Principal: principal, Payload: p, Sig: sig}
+	return Ratification{Principal: principal, Payload: p, Sig: sig, Author: principal}
+}
+
+// parse parses bodies as comments posted by alice.
+func parse(bodies ...string) []Ratification {
+	var cs []Comment
+	for _, b := range bodies {
+		cs = append(cs, Comment{Author: "alice", Body: b})
+	}
+	return ParseComments(cs)
 }
 
 func joinAllowed(parts ...[]byte) []byte {
@@ -229,7 +238,7 @@ func TestFormatParseRoundTrip(t *testing.T) {
 		t.Fatalf("layout:\n%s", c)
 	}
 	for _, body := range []string{c, strings.ReplaceAll(c, "\n", "\r\n"), "hello\n" + c + "\nbye\n" + c} {
-		got := ParseComments([]string{body})
+		got := parse(body)
 		if len(got) == 0 {
 			t.Fatalf("nothing parsed from %q", body)
 		}
@@ -239,11 +248,11 @@ func TestFormatParseRoundTrip(t *testing.T) {
 			t.Fatalf("round trip mismatch: %+v", got[0])
 		}
 	}
-	if n := len(ParseComments([]string{"x" + c + c})); n != 2 {
+	if n := len(parse("x" + c + c)); n != 2 {
 		t.Fatalf("want 2 blocks, got %d", n)
 	}
 	// A parsed comment still verifies.
-	got := ParseComments([]string{c})
+	got := parse(c)
 	cc := canon(t, got[0].Payload)
 	if err := Verify(cc, got[0].Sig, allowed(t, "alice", ak), "alice"); err != nil {
 		t.Fatal(err)
@@ -256,7 +265,7 @@ func TestParseIgnoresGarbage(t *testing.T) {
 	blk := func(principal, json, sig string) string {
 		return "<!-- factory:ratify v1 -->\nprincipal: " + principal + "\n```json\n" + json + "\n```\n```\n" + sig + "\n```\n<!-- /factory:ratify -->"
 	}
-	if n := len(ParseComments([]string{blk("alice", js, sig)})); n != 1 {
+	if n := len(parse(blk("alice", js, sig))); n != 1 {
 		t.Fatalf("control block should parse, got %d", n)
 	}
 	bad := []string{
@@ -278,7 +287,7 @@ func TestParseIgnoresGarbage(t *testing.T) {
 		strings.Repeat("A", 64*1024) + blk("alice", js, sig),
 	}
 	for i, b := range bad {
-		if got := ParseComments([]string{b}); len(got) != 0 {
+		if got := parse(b); len(got) != 0 {
 			t.Errorf("case %d parsed: %+v", i, got)
 		}
 	}
@@ -290,7 +299,7 @@ func FuzzParseComments(f *testing.F) {
 	f.Add("<!-- factory:ratify v1 -->\nprincipal: alice\n```json\na\nb\nc\nd\n```\n<!-- /factory:ratify -->")
 	f.Add("<!-- factory:ratify v1 -->\r\n```\r\n<!-- /factory:ratify -->")
 	f.Add("")
-	f.Fuzz(func(t *testing.T, body string) { ParseComments([]string{body}) })
+	f.Fuzz(func(t *testing.T, body string) { parse(body) })
 }
 
 func TestFormatCommentRejectsBadPrincipal(t *testing.T) {
@@ -319,9 +328,9 @@ func TestEvaluateSkipsNonOwnersWithoutVerify(t *testing.T) {
 	// 200 distinct non-owner candidates must not hit the verify cap.
 	var rs []Ratification
 	for i := 0; i < 200; i++ {
-		rs = append(rs, Ratification{Principal: fmt.Sprintf("user%d", i), Payload: p, Sig: []byte(fmt.Sprint(i))})
+		rs = append(rs, Ratification{Principal: fmt.Sprintf("user%d", i), Payload: p, Sig: []byte(fmt.Sprint(i)), Author: fmt.Sprintf("user%d", i)})
 	}
-	rs = append(rs, Ratification{Principal: "bad name", Payload: p, Sig: good.Sig})
+	rs = append(rs, Ratification{Principal: "bad name", Payload: p, Sig: good.Sig, Author: "bad name"})
 	rs = append(rs, good)
 	st, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
 	if err != nil || !st.Ratified {
@@ -335,7 +344,7 @@ func TestEvaluateStopsAfterVerifiedPrincipal(t *testing.T) {
 	good := signAs(t, ak, "alice", p)
 	rs := []Ratification{good}
 	for i := 0; i < 200; i++ { // would exceed the cap if each were verified
-		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i))})
+		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i)), Author: "alice"})
 	}
 	st, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
 	if err != nil || !st.Ratified {
@@ -348,11 +357,53 @@ func TestEvaluateVerifyCap(t *testing.T) {
 	p := payload(7, "base1", fx)
 	var rs []Ratification
 	for i := 0; i < maxVerifyCalls+1; i++ { // distinct failing sigs from an owner
-		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i))})
+		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i)), Author: "alice"})
 	}
 	rs = append(rs, signAs(t, ak, "alice", p))
 	_, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
 	if err == nil || !strings.Contains(err.Error(), "too many candidate ratifications") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestParseCommentsAttachesAuthor(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	c, err := FormatComment(signAs(t, ak, "alice", payload(7, "base1", fx)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ParseComments([]Comment{{Author: "bob", Body: c}, {Author: "Alice", Body: c + c}})
+	if len(got) != 3 || got[0].Author != "bob" || got[1].Author != "Alice" || got[2].Author != "Alice" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// A ratification counts only when posted by its principal (case-insensitively).
+func TestEvaluateRequiresAuthorIsPrincipal(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	for author, want := range map[string]bool{"alice": true, "ALICE": true, "mallory": false, "": false} {
+		r := signAs(t, ak, "alice", p)
+		r.Author = author
+		st, err := Evaluate(testFrame(t), p, []Ratification{r}, allowed(t, "alice", ak), nil)
+		if err != nil || st.Ratified != want {
+			t.Errorf("author %q: st=%+v err=%v, want ratified=%v", author, st, err, want)
+		}
+	}
+}
+
+// Comments by other users are filtered out before the verify cap, so they can
+// never block a PR.
+func TestEvaluateForeignJunkDoesNotUseVerifyCap(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	var rs []Ratification
+	for i := 0; i < 100; i++ {
+		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i)), Author: "mallory"})
+	}
+	rs = append(rs, signAs(t, ak, "alice", p))
+	st, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
+	if err != nil || !st.Ratified {
+		t.Fatalf("st=%+v err=%v", st, err)
 	}
 }

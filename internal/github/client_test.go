@@ -505,3 +505,17 @@ func TestCompareCommitsPaginates(t *testing.T) {
 		t.Fatalf("len %d err %v", len(got), err)
 	}
 }
+
+func TestCommentsCarryAuthor(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets/issues/7/comments" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `[{"body":"one","user":{"login":"alice"}},{"body":"two","user":{"login":"bob"}}]`)
+	})
+	got, err := c.Comments("acme/widgets", 7)
+	if err != nil || !reflect.DeepEqual(got, []Comment{{Author: "alice", Body: "one"}, {Author: "bob", Body: "two"}}) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}

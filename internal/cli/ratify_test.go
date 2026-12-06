@@ -168,9 +168,7 @@ func postSigned(t *testing.T, f *github.Fake, key, principal string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Comment(tRepo, tPR, body); err != nil {
-		t.Fatal(err)
-	}
+	f.AddComment(tRepo, tPR, principal, body)
 }
 
 func TestRatifyListPrintsCode(t *testing.T) {
@@ -244,6 +242,7 @@ func TestVerifySetsSuccess(t *testing.T) {
 	k := genKeys(t)
 	f := newFakePR(t, signerLine(t, "alice", k.alice))
 	f.Labels[github.Key(tRepo, tPR)] = []string{"factory:frame-unsigned", "keep"}
+	f.Login = "alice" // the signer posts with their own GitHub account
 	useFake(t, f)
 	c := listCode(t)
 	if code, out, errOut := runFactory(t, signArgs(c, k.alice, "alice")...); code != 0 {
@@ -621,5 +620,47 @@ func TestUnparseableOriginNeedsHost(t *testing.T) {
 	}
 	if code, out, errOut := runFactory(t, "--host", "ghes.corp.example", "frame", "ratify", "7", "--repo", tRepo); code != 0 {
 		t.Fatalf("with --host: exit %d: %s%s", code, out, errOut)
+	}
+}
+
+// A valid signature counts only in a comment its principal posted: the same
+// comment reposted by another account is ignored.
+func TestVerifyIgnoresRatificationPostedByAnotherUser(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	f.Login = "mallory"
+	useFake(t, f)
+	if code, out, errOut := runFactory(t, signArgs(listCode(t), k.alice, "alice")...); code != 0 {
+		t.Fatalf("sign exit %d: %s%s", code, out, errOut)
+	}
+	if code, out := runVerify(t); code != 0 || lastCheck(t, f).Conclusion != "failure" {
+		t.Fatalf("verify exit %d check %+v: %s", code, lastCheck(t, f), out)
+	}
+}
+
+// On a public repo anyone can comment: junk ratify comments from a non-owner
+// must not use up the verify budget and block the owner's valid signature.
+func TestVerifyForeignJunkCommentsCannotBlock(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	pf, err := buildPayload(f, tRepo, tPR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 100; i++ {
+		sig := fmt.Sprintf("-----BEGIN SSH SIGNATURE-----\nJUNK%d\n-----END SSH SIGNATURE-----\n", i)
+		body, err := ratify.FormatComment(ratify.Ratification{Principal: "alice", Payload: pf.payload, Sig: []byte(sig)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.AddComment(tRepo, tPR, "troll", body)
+	}
+	postSigned(t, f, k.alice, "alice")
+	useFake(t, f)
+	if code, out := runVerify(t); code != 0 {
+		t.Fatalf("verify exit %d: %s", code, out)
+	}
+	if s := lastCheck(t, f); s.Conclusion != "success" {
+		t.Fatalf("check run %+v", s)
 	}
 }
