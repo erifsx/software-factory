@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"reflect"
 	"sort"
@@ -70,18 +71,39 @@ func decodeStrict(b []byte, v any) error {
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
-	if _, err := dec.Token(); err == nil {
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("unexpected data after JSON value")
 	}
 	return nil
 }
 
-func checkGlob(p string) error {
-	if p == "" {
-		return errors.New("empty glob")
+func requireArray(b []byte) error {
+	t := bytes.TrimSpace(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+	if len(t) == 0 || t[0] != '[' {
+		return errors.New("top level must be a JSON array")
 	}
-	if !doublestar.ValidatePattern(p) {
-		return fmt.Errorf("invalid glob %q", p)
+	return nil
+}
+
+// stripRoot removes one leading "/" (CODEOWNERS-style root anchor).
+func stripRoot(g string) string { return strings.TrimPrefix(g, "/") }
+
+// checkGlob rejects globs that doublestar would silently never match.
+func checkGlob(g string) error {
+	n := stripRoot(g)
+	if n == "" {
+		return fmt.Errorf("empty glob %q", g)
+	}
+	if strings.HasPrefix(n, "/") || strings.Contains(n, "//") {
+		return fmt.Errorf("invalid glob %q: empty path segment", g)
+	}
+	for _, seg := range strings.Split(n, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("invalid glob %q: %q path segment not allowed", g, seg)
+		}
+	}
+	if !doublestar.ValidatePattern(n) {
+		return fmt.Errorf("invalid glob %q", g)
 	}
 	return nil
 }
@@ -89,6 +111,9 @@ func checkGlob(p string) error {
 // LoadBanned parses a banned-text rule file.
 func LoadBanned(b []byte) ([]BannedRule, error) {
 	var raw []bannedJSON
+	if err := requireArray(b); err != nil {
+		return nil, fmt.Errorf("banned rules: %w", err)
+	}
 	if err := decodeStrict(b, &raw); err != nil {
 		return nil, fmt.Errorf("banned rules: %w", err)
 	}
@@ -97,12 +122,18 @@ func LoadBanned(b []byte) ([]BannedRule, error) {
 		if r.Text == "" {
 			return nil, fmt.Errorf("banned rule %d: text is required", i)
 		}
+		if r.Why == "" {
+			return nil, fmt.Errorf("banned rule %q: why is required", r.Text)
+		}
 		rule := BannedRule{Text: r.Text, Why: r.Why}
 		for _, a := range r.Allow {
 			for _, g := range a.Files {
 				if err := checkGlob(g); err != nil {
 					return nil, fmt.Errorf("banned rule %q: %w", r.Text, err)
 				}
+			}
+			if a.Why == "" {
+				return nil, fmt.Errorf("banned rule %q: allow entry needs why", r.Text)
 			}
 			rule.Allow = append(rule.Allow, Allow{Files: a.Files, With: a.With, Why: a.Why})
 		}
@@ -135,7 +166,7 @@ func DefaultBanned() []BannedRule {
 
 func globMatchAny(globs []string, path string) bool {
 	for _, g := range globs {
-		if ok, err := doublestar.Match(g, path); err == nil && ok {
+		if ok, err := doublestar.Match(stripRoot(g), path); err == nil && ok {
 			return true
 		}
 	}
@@ -167,7 +198,7 @@ func CheckBanned(ch []gitdiff.Change, f *Frame, rules []BannedRule) []Violation 
 				}
 				out = append(out, Violation{
 					Rule: r.Text, Path: c.Path, Line: l.N,
-					Message: fmt.Sprintf("%s:%d: banned text %q: %s; %s", c.Path, l.N, r.Text, r.Why, fixHint),
+					Message: fmt.Sprintf("%s:%d: banned text \"%s\": %s; %s", c.Path, l.N, r.Text, r.Why, fixHint),
 				})
 			}
 		}
@@ -179,6 +210,9 @@ func CheckBanned(ch []gitdiff.Change, f *Frame, rules []BannedRule) []Violation 
 // absent; a missing "value" is an error.
 func LoadPins(b []byte) ([]Pin, error) {
 	var raw []pinJSON
+	if err := requireArray(b); err != nil {
+		return nil, fmt.Errorf("pins: %w", err)
+	}
 	if err := decodeStrict(b, &raw); err != nil {
 		return nil, fmt.Errorf("pins: %w", err)
 	}
@@ -186,6 +220,9 @@ func LoadPins(b []byte) ([]Pin, error) {
 	for i, r := range raw {
 		if err := checkGlob(r.Files); err != nil {
 			return nil, fmt.Errorf("pin %d: files: %w", i, err)
+		}
+		if r.Why == "" {
+			return nil, fmt.Errorf("pin %d (%s): why is required", i, r.Key)
 		}
 		if r.Key == "" {
 			return nil, fmt.Errorf("pin %d: key is required", i)
@@ -234,7 +271,7 @@ func CheckPins(repo fs.FS, pins []Pin) []Violation {
 	winner := map[k]Pin{}
 	var out []Violation
 	for _, p := range pins {
-		files, err := doublestar.Glob(repo, p.Files, doublestar.WithFilesOnly())
+		files, err := doublestar.Glob(repo, stripRoot(p.Files), doublestar.WithFilesOnly(), doublestar.WithFailOnIOErrors())
 		if err != nil {
 			out = append(out, pinViolation(p, p.Files, fmt.Sprintf("cannot evaluate glob: %v", err)))
 			continue

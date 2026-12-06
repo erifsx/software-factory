@@ -1,6 +1,8 @@
 package frame
 
 import (
+	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -88,7 +90,10 @@ func TestLoadBanned(t *testing.T) {
 	if err != nil || len(rules) != 1 || rules[0].Allow[0].With != "w" {
 		t.Fatalf("%v %+v", err, rules)
 	}
-	for _, bad := range []string{`{`, `[{"why":"y"}]`, `[{"text":"x","bogus":1}]`, `[{"text":"x","allow":[{"files":["["]}]}]`} {
+	for _, bad := range []string{`{`, `[{"why":"y"}]`, `[{"text":"x","bogus":1}]`, `[{"text":"x","allow":[{"files":["["]}]}]`,
+		`[{"text":"x","why":"y"}] garbage`, `null`, `{}`, `[{"text":"x"}]`,
+		`[{"text":"x","why":"y","allow":[{"files":["a"]}]}]`,
+		`[{"text":"x","why":"y","allow":[{"files":["../a"],"why":"z"}]}]`} {
 		if _, err := LoadBanned([]byte(bad)); err == nil {
 			t.Errorf("expected error for %s", bad)
 		}
@@ -184,9 +189,43 @@ func TestLoadPins(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "pin needs a value") {
 		t.Fatalf("got %v", err)
 	}
-	for _, bad := range []string{`[{"key":"k","value":1}]`, `[{"files":"p","value":1}]`, `[{"files":"[","key":"k","value":1}]`, `x`} {
+	for _, bad := range []string{`[{"key":"k","value":1}]`, `[{"files":"p","value":1}]`, `[{"files":"[","key":"k","value":1}]`, `x`,
+		`[{"files":"p","key":"k","value":1,"why":"w"}] garbage`, `null`, `{}`, `[{"files":"p","key":"k","value":1}]`,
+		`[{"files":"../x.json","key":"k","value":1,"why":"w"}]`, `[{"files":"a/./b.json","key":"k","value":1,"why":"w"}]`,
+		`[{"files":"//a.json","key":"k","value":1,"why":"w"}]`} {
 		if _, err := LoadPins([]byte(bad)); err == nil {
 			t.Errorf("expected error for %s", bad)
 		}
+	}
+}
+
+type errFS struct{ fs.FS }
+
+func (errFS) ReadDir(string) ([]fs.DirEntry, error) { return nil, errors.New("boom") }
+func (e errFS) Open(n string) (fs.File, error) {
+	if n == "." {
+		return nil, errors.New("boom")
+	}
+	return e.FS.Open(n)
+}
+
+func TestPinsRootAnchorAndIOError(t *testing.T) {
+	pins := []Pin{{Files: "/package.json", Key: "a", Value: "x", Why: "w"}}
+	if v := CheckPins(pkg(`{"a":"y"}`), pins); len(v) != 1 {
+		t.Fatalf("anchored pin not enforced: %+v", v)
+	}
+	if v := CheckPins(pkg(`{"a":"x"}`), pins); len(v) != 0 {
+		t.Fatalf("%+v", v)
+	}
+	glob := []Pin{{Files: "*.json", Key: "a", Value: "x", Why: "w"}}
+	if v := CheckPins(errFS{pkg(`{"a":"x"}`)}, glob); len(v) != 1 {
+		t.Fatalf("I/O error must be a violation: %+v", v)
+	}
+}
+
+func TestBannedAllowRootAnchored(t *testing.T) {
+	rules := []BannedRule{{Text: "x", Why: "w", Allow: []Allow{{Files: []string{"/scripts/**"}, Why: "g"}}}}
+	if v := CheckBanned(addChange("scripts/a.js", "x"), nil, rules); len(v) != 0 {
+		t.Fatalf("%+v", v)
 	}
 }
