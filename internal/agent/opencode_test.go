@@ -23,8 +23,13 @@ func TestParseOpencode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if res.Summary != "done" || res.Turns != 2 || res.CostUSD < 0.0299 || res.CostUSD > 0.0301 {
+	if res.Summary != "done" || res.Turns != 2 || res.CostUSD < 0.0299 || res.CostUSD > 0.0301 || res.IsError {
 		t.Fatalf("Result = %+v", res)
+	}
+	res, err = a.Parse([]byte(`{"type":"text","part":{"type":"text","text":"half"}}
+{"type":"error","error":{"name":"APIError","data":{"message":"overloaded"}}}`))
+	if err != nil || !res.IsError || res.Summary != "half" {
+		t.Fatalf("error after text: %+v %v", res, err)
 	}
 	errStream := `{"type":"step_start","part":{"type":"step-start"}}
 {"type":"error","error":{"name":"ProviderModelNotFoundError","data":{"message":"model not found"}}}

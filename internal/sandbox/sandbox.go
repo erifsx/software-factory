@@ -45,8 +45,13 @@ type Result struct {
 
 // Runner runs a Spec. A non-zero exit or a timeout is reported in Result,
 // not as an error. Cancelling ctx kills the command and returns ctx.Err().
+//
+// Isolated reports whether the command runs in an isolated sandbox (a
+// container) where permission-bypass flags are safe. Callers fail closed:
+// unknown runners must report false.
 type Runner interface {
 	Run(ctx context.Context, s Spec) (Result, error)
+	Isolated() bool
 }
 
 // defaultPath is used for the child's PATH when the parent has none.
@@ -69,6 +74,9 @@ var envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 type HostRunner struct {
 	AllowedRoots []string // Worktree and Scratch must lie strictly inside one of these
 }
+
+// Isolated implements Runner: the host is never isolated.
+func (HostRunner) Isolated() bool { return false }
 
 // Run implements Runner.
 func (h HostRunner) Run(ctx context.Context, s Spec) (Result, error) {

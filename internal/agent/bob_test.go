@@ -45,6 +45,8 @@ func TestCommandsBob(t *testing.T) {
 			[]string{"bob", "-p", "P", "--format", "json", "--yolo"}},
 		{"v1 cost", Request{Prompt: "P", MaxCostUSD: 1, Sandbox: SandboxContainer},
 			[]string{"bob", "-p", "P", "--format", "json", "--yolo", "--max-cost", "1"}},
+		{"v1 host has no yolo", Request{Prompt: "P", Sandbox: SandboxHost},
+			[]string{"bob", "-p", "P", "--format", "json"}},
 	})
 }
 
@@ -59,7 +61,7 @@ func TestParseBob(t *testing.T) {
 	}
 	// A result-style object with cost and turns.
 	res, err = a.Parse([]byte(`{"type":"result","result":"ok","total_cost_usd":0.2,"num_turns":4}`))
-	if err != nil || res.Summary != "ok" || res.CostUSD != 0.2 || res.Turns != 4 {
+	if err != nil || res.Summary != "ok" || res.CostUSD != 0.2 || res.Turns != 4 || res.IsError {
 		t.Fatalf("result form: %+v %v", res, err)
 	}
 	// A stream of assistant message deltas.
@@ -70,7 +72,16 @@ func TestParseBob(t *testing.T) {
 {"type":"result","status":"success"}
 `
 	res, err = a.Parse([]byte(stream))
-	if err != nil || res.Summary != "done" {
+	if err != nil || res.Summary != "done" || res.IsError {
 		t.Fatalf("stream form: %+v %v", res, err)
+	}
+	res, err = a.Parse([]byte(`{"type":"message","role":"assistant","content":"partial"}
+{"type":"result","status":"error","error":{"message":"quota"}}`))
+	if err != nil || !res.IsError || res.Summary != "partial" {
+		t.Fatalf("error result: %+v %v", res, err)
+	}
+	res, err = a.Parse([]byte(`{"response":"x","error":{"message":"boom"}}`))
+	if err != nil || !res.IsError {
+		t.Fatalf("response with error: %+v %v", res, err)
 	}
 }

@@ -550,3 +550,13 @@ func TestHostRunnerRequiresAllowedRoots(t *testing.T) {
 		t.Fatal("HostRunner without AllowedRoots ran")
 	}
 }
+
+func TestRunnerIsolated(t *testing.T) {
+	var d, h Runner = DockerRunner{}, HostRunner{}
+	if !d.Isolated() {
+		t.Fatal("DockerRunner must report Isolated() == true")
+	}
+	if h.Isolated() {
+		t.Fatal("HostRunner must report Isolated() == false")
+	}
+}

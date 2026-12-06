@@ -6,15 +6,19 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"text/template"
 	"time"
 	"unicode/utf8"
@@ -30,11 +34,13 @@ const (
 	ModeImplement Mode = "implement"
 )
 
-// Sandbox kinds. The permission-bypass flags are used only for
-// SandboxContainer; any other value gets the host-safe flags.
+// SandboxKind says where the agent runs. The permission-bypass flags are
+// used only for SandboxContainer; any other value gets the host-safe flags.
+type SandboxKind string
+
 const (
-	SandboxContainer = "container"
-	SandboxHost      = "host"
+	SandboxContainer SandboxKind = "container"
+	SandboxHost      SandboxKind = "host"
 )
 
 // BlockedPath is where a headless agent writes the reason it is blocked,
@@ -43,6 +49,10 @@ const BlockedPath = ".factory-run/blocked.md"
 
 // maxBlocked caps how much of blocked.md is read.
 const maxBlocked = 64 << 10
+
+// maxStdout caps the captured agent stdout; the tail is kept, since the
+// final result is at the end. A variable so tests can lower it.
+var maxStdout = 32 << 20
 
 // Request is one agent invocation.
 type Request struct {
@@ -55,8 +65,8 @@ type Request struct {
 	MaxCostUSD        float64 // 0 omits the flag
 	Timeout           time.Duration
 	Image             string
-	Sandbox           string    // SandboxContainer or SandboxHost
-	Log               io.Writer // redacting; receives stdout and stderr
+	Sandbox           SandboxKind // SandboxContainer or SandboxHost
+	Log               io.Writer   // redacting; receives stdout and stderr
 }
 
 // Result is the parsed outcome of a run.
@@ -67,6 +77,8 @@ type Result struct {
 	CostUSD  float64 // 0 if unknown
 	Turns    int     // 0 if unknown
 	Blocked  string  // contents of .factory-run/blocked.md if present
+	IsError  bool    // the agent reported an error (claude is_error, a failed turn, an error event)
+	Subtype  string  // claude's result subtype, e.g. "success" or "error_max_turns"
 }
 
 // Agent is one coding-agent CLI adapter.
@@ -106,15 +118,12 @@ func Validate(a Agent, runner sandbox.Runner, r Request) error {
 	default:
 		return fmt.Errorf("agent %s: unknown sandbox %q (want %s or %s)", a.Name(), r.Sandbox, SandboxContainer, SandboxHost)
 	}
-	switch runner.(type) {
-	case sandbox.HostRunner, *sandbox.HostRunner:
-		if r.Sandbox != SandboxHost {
-			return fmt.Errorf("agent %s: sandbox %q does not match the host runner", a.Name(), r.Sandbox)
-		}
-	case sandbox.DockerRunner, *sandbox.DockerRunner:
-		if r.Sandbox != SandboxContainer {
-			return fmt.Errorf("agent %s: sandbox %q does not match the container runner", a.Name(), r.Sandbox)
-		}
+	// Fail closed: bypass flags only with a runner that says it is isolated.
+	if r.Sandbox == SandboxContainer && !runner.Isolated() {
+		return fmt.Errorf("agent %s: sandbox %q needs an isolated runner, but the runner is not isolated", a.Name(), r.Sandbox)
+	}
+	if r.Sandbox == SandboxHost && runner.Isolated() {
+		return fmt.Errorf("agent %s: sandbox %q does not match an isolated (container) runner", a.Name(), r.Sandbox)
 	}
 	if _, ok := a.(Bob); ok && r.Sandbox != SandboxContainer {
 		// Without --yolo bob's non-interactive mode is read-only.
@@ -125,6 +134,9 @@ func Validate(a Agent, runner sandbox.Runner, r Request) error {
 	}
 	if strings.HasPrefix(r.Prompt, "-") {
 		return fmt.Errorf("agent %s: prompt must not start with '-'", a.Name())
+	}
+	if strings.HasPrefix(r.Model, "-") {
+		return fmt.Errorf("agent %s: model must not start with '-'", a.Name())
 	}
 	if r.Worktree == "" {
 		return fmt.Errorf("agent %s: empty worktree", a.Name())
@@ -151,12 +163,12 @@ func Run(ctx context.Context, a Agent, runner sandbox.Runner, r Request) (Result
 	}
 	env["FACTORY_RUN"] = "1"
 
-	var out bytes.Buffer
+	out := &tailBuffer{max: maxStdout}
 	var log io.Writer
 	if r.Log != nil {
 		log = &lockedWriter{w: r.Log}
 	}
-	stdout := &teeWriter{buf: &out, log: log}
+	stdout := &teeWriter{buf: out, log: log}
 	var stderr io.Writer
 	if log != nil {
 		stderr = &teeWriter{log: log}
@@ -214,11 +226,16 @@ func readBlocked(worktree string) string {
 	if _, err := root.Lstat(BlockedPath); errors.Is(err, fs.ErrNotExist) {
 		return ""
 	}
-	f, err := root.Open(BlockedPath)
+	// O_NONBLOCK so a FIFO cannot hang the open; only regular files are read.
+	unsafe := "(" + BlockedPath + " exists but could not be read safely)"
+	f, err := root.OpenFile(BlockedPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "(" + BlockedPath + " exists but could not be read safely)"
+		return unsafe
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return unsafe
+	}
 	b, err := io.ReadAll(io.LimitReader(f, maxBlocked))
 	if err != nil || len(b) == 0 {
 		return "(" + BlockedPath + " exists but could not be read)"
@@ -227,10 +244,40 @@ func readBlocked(worktree string) string {
 }
 
 // teeWriter appends to buf and copies to log. A log failure is ignored so it
-// never kills the agent; buf always gets every byte.
+// never kills the agent.
 type teeWriter struct {
-	buf *bytes.Buffer
+	buf io.Writer
 	log io.Writer
+}
+
+// tailBuffer keeps the last max bytes written to it. It grows to at most
+// 2*max before compacting, so each byte is copied O(1) times on average.
+type tailBuffer struct {
+	max int
+	b   []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if n >= t.max {
+		t.b = append(t.b[:0], p[n-t.max:]...)
+		return n, nil
+	}
+	if len(t.b)+n > 2*t.max {
+		keep := t.max - n
+		copy(t.b, t.b[len(t.b)-keep:])
+		t.b = t.b[:keep]
+	}
+	t.b = append(t.b, p...)
+	return n, nil
+}
+
+// Bytes returns the last max bytes written.
+func (t *tailBuffer) Bytes() []byte {
+	if len(t.b) > t.max {
+		return t.b[len(t.b)-t.max:]
+	}
+	return t.b
 }
 
 func (t *teeWriter) Write(p []byte) (int, error) {
@@ -365,8 +412,11 @@ func obj(m map[string]json.RawMessage, key string) map[string]json.RawMessage {
 //go:embed prompts/*.md
 var promptFS embed.FS
 
-// PromptData fills the prompt templates.
+// PromptData fills the prompt templates. Fence is set by Prompt to a fresh
+// random tag name (issue-<16 hex>); templates wrap the issue title and body
+// in <{{.Fence}}> ... </{{.Fence}}>. Any caller value is overwritten.
 type PromptData struct {
+	Fence                                        string
 	Repo                                         string
 	Issue                                        int
 	Title, Body, Branch, PlanPath, VerifyCommand string
@@ -391,6 +441,13 @@ func Prompt(mode Mode, repoDir string, data PromptData) (string, error) {
 			return "", fmt.Errorf("%s: %w", name, err)
 		}
 	}
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("prompt %s: nonce: %w", name, err)
+	}
+	data.Fence = "issue-" + hex.EncodeToString(nonce)
+	data.Title = neutralise(data.Title)
+	data.Body = neutralise(data.Body)
 	tmpl, err := template.New(name).Option("missingkey=error").Parse(string(src))
 	if err != nil {
 		return "", fmt.Errorf("prompt %s: %w", name, err)
@@ -421,3 +478,10 @@ func readOverride(repoDir, name string) ([]byte, error) {
 	}
 	return b, nil
 }
+
+// fenceCloseRE matches anything that looks like a closing issue fence.
+var fenceCloseRE = regexp.MustCompile(`(?i)</(\s*issue-)`)
+
+// neutralise defuses closing-fence look-alikes in issue text, so the text
+// cannot end the fence early even if it guessed the nonce.
+func neutralise(s string) string { return fenceCloseRE.ReplaceAllString(s, `<\/$1`) }

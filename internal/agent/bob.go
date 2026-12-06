@@ -48,7 +48,9 @@ func (b Bob) Command(r Request) []string {
 
 // Parse implements Agent. An explicit final answer ("response", or
 // "result" on a type=result object) wins; otherwise the concatenated
-// deltas of the last assistant message are used.
+// deltas of the last assistant message are used. IsError is set when any
+// object carries a non-null "error", is_error true, or a non-success
+// result status.
 func (b Bob) Parse(stdout []byte) (Result, error) {
 	var res Result
 	var final string
@@ -56,11 +58,20 @@ func (b Bob) Parse(stdout []byte) (Result, error) {
 	var stream strings.Builder
 	var haveStream bool
 	for _, m := range objects(stdout) {
+		if raw, ok := m["error"]; ok && string(raw) != "null" {
+			res.IsError = true
+		}
+		if raw, ok := m["is_error"]; ok && string(raw) == "true" {
+			res.IsError = true
+		}
 		if s := str(m, "response"); s != "" {
 			final, haveFinal = s, true
 		}
 		switch str(m, "type") {
 		case "result":
+			if st := str(m, "status"); st != "" && st != "success" {
+				res.IsError = true
+			}
 			if s := str(m, "result"); s != "" {
 				final, haveFinal = s, true
 			}

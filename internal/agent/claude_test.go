@@ -25,7 +25,7 @@ func TestParseClaude(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if res.Summary != "done" || res.CostUSD != 0.12 || res.Turns != 7 {
+	if res.Summary != "done" || res.CostUSD != 0.12 || res.Turns != 7 || res.IsError || res.Subtype != "success" {
 		t.Fatalf("Result = %+v", res)
 	}
 	// stream-json / verbose array forms: the last result object wins.
@@ -48,9 +48,9 @@ func TestParseClaude(t *testing.T) {
 	if err != nil || res.Summary != "done" {
 		t.Fatalf("noise: %+v %v", res, err)
 	}
-	_, err = a.Parse([]byte(`{"type":"result","is_error":true,"subtype":"error_max_turns","num_turns":40}`))
-	if err != nil {
-		t.Fatalf("an error result still parses: %v", err)
+	res, err = a.Parse([]byte(`{"type":"result","is_error":true,"subtype":"error_max_turns","num_turns":40}`))
+	if err != nil || !res.IsError || res.Subtype != "error_max_turns" || res.Turns != 40 {
+		t.Fatalf("an error result still parses with IsError: %+v %v", res, err)
 	}
 	if _, err := a.Parse([]byte(`{"type":"assistant"}`)); err == nil || !strings.Contains(err.Error(), "result") {
 		t.Fatalf("no result: %v", err)

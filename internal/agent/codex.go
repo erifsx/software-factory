@@ -62,6 +62,7 @@ func (c Codex) Parse(stdout []byte) (Result, error) {
 		}
 	}
 	if found {
+		res.IsError = lastErr != ""
 		return res, nil
 	}
 	if lastErr != "" {

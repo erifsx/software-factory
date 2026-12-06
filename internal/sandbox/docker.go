@@ -65,6 +65,9 @@ func (d DockerRunner) Args(s Spec, envFile string) []string {
 	return append(a, s.Cmd...)
 }
 
+// Isolated implements Runner: the container is the sandbox.
+func (DockerRunner) Isolated() bool { return true }
+
 // Run implements Runner. The env file is deleted once the container writes
 // its first byte or after a short grace period, and always before Run
 // returns. On timeout or cancel the container is killed with `docker kill`,

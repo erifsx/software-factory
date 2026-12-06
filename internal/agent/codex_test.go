@@ -23,8 +23,14 @@ func TestParseCodex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if res.Summary != "done" || res.Turns != 1 || res.CostUSD != 0 {
+	if res.Summary != "done" || res.Turns != 1 || res.CostUSD != 0 || res.IsError {
 		t.Fatalf("Result = %+v", res)
+	}
+	// A message followed by a failed turn parses with IsError.
+	res, err = a.Parse([]byte(`{"type":"item.completed","item":{"type":"agent_message","text":"half"}}
+{"type":"turn.failed","error":{"message":"rate limited"}}`))
+	if err != nil || !res.IsError || res.Summary != "half" {
+		t.Fatalf("failed after message: %+v %v", res, err)
 	}
 	_, err = a.Parse(readFixture(t, "codex-failed.jsonl"))
 	if err == nil || !strings.Contains(err.Error(), "model_not_found") {

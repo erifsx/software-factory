@@ -44,7 +44,10 @@ func (c Claude) Parse(stdout []byte) (Result, error) {
 			continue
 		}
 		found = true
-		res = Result{Summary: str(m, "result")}
+		res = Result{Summary: str(m, "result"), Subtype: str(m, "subtype")}
+		if raw, ok := m["is_error"]; ok && string(raw) == "true" {
+			res.IsError = true
+		}
 		if v, ok := num(m, "total_cost_usd"); ok {
 			res.CostUSD = v
 		}
