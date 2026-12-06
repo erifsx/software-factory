@@ -300,31 +300,36 @@ func TestCheckNoCommitsUsesHeadSideRules(t *testing.T) {
 
 func TestCheckRangeMergeBaseDiffersFromLeft(t *testing.T) {
 	dir := newRepo(t)
+	dropped := strings.Replace(testCodeowners, "/eslint.config.js @o\n", "", 1)
 	git(t, dir, "checkout", "-q", "-b", "feat")
 	put(t, dir, "src/a.ts", "ok\nmore\n")
 	commit(t, dir, "feat")
 	git(t, dir, "checkout", "-q", "main")
 	// main drops eslint.config.js from the frame after the branch point.
-	put(t, dir, ".github/CODEOWNERS", strings.Replace(testCodeowners, "/eslint.config.js @o\n", "", 1))
+	put(t, dir, ".github/CODEOWNERS", dropped)
 	commit(t, dir, "main drops entry")
 	git(t, dir, "checkout", "-q", "feat")
+	// feat drops it too, then edits the file: only the merge-base still frames it.
+	put(t, dir, ".github/CODEOWNERS", dropped)
 	put(t, dir, "eslint.config.js", "// eslint-disable\n")
-	commit(t, dir, "feat touches eslint config")
-	// Three-dot: base is the merge-base (still has the entry) so the file is frame.
+	commit(t, dir, "feat drops entry and touches eslint config")
+	// Three-dot: the base is the merge-base, whose frame has the entry, so the
+	// file is a frame change and its banned text is not scanned. Using main
+	// (the left side) instead would make it a plain file with a violation.
 	r, err := Check(dir, gitdiff.Range, "main...feat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(r.FrameChanges, []string{"eslint.config.js"}) || r.Failed() {
+	if !reflect.DeepEqual(r.FrameChanges, []string{".github/CODEOWNERS", "eslint.config.js"}) || r.Failed() {
 		t.Fatalf("three-dot: %+v", r)
 	}
-	// Two-dot: left is main itself, whose frame lacks the entry, and the head
-	// CODEOWNERS (feat) still has it; the union still contains it.
+	// Two-dot: left is main itself, whose frame lacks the entry, as does the
+	// head's: the file is not frame and its banned text is reported.
 	r, err = Check(dir, gitdiff.Range, "main..feat")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Failed() {
+	if !r.Failed() || r.Violations[0].Path != "eslint.config.js" {
 		t.Fatalf("two-dot: %+v", r)
 	}
 }

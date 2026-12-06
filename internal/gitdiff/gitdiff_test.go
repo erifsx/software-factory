@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -399,5 +400,31 @@ func TestNulByteCannotHideLines(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("worktree: line hidden: %+v", cs)
+	}
+}
+
+// A conflicted index has no single staged state: TreeFS("") refuses it.
+func TestTreeFSUnmergedIndexIsError(t *testing.T) {
+	dir := initRepo(t)
+	write(t, dir, "a.txt", "base\n")
+	commitAll(t, dir, "base")
+	run(t, dir, "checkout", "-q", "-b", "x")
+	write(t, dir, "a.txt", "x\n")
+	commitAll(t, dir, "x")
+	run(t, dir, "checkout", "-q", "main")
+	write(t, dir, "a.txt", "main\n")
+	commitAll(t, dir, "main")
+	merge := exec.Command("git", "merge", "-q", "x")
+	merge.Dir = dir
+	if out, err := merge.CombinedOutput(); err == nil {
+		t.Fatalf("merge did not conflict:\n%s", out)
+	}
+	_, err := TreeFS(dir, "")
+	if err == nil || !strings.Contains(err.Error(), `unmerged entry "a.txt"`) {
+		t.Fatalf("err = %v", err)
+	}
+	// A commit's tree is unaffected by the conflicted index.
+	if _, err := TreeFS(dir, "HEAD"); err != nil {
+		t.Fatal(err)
 	}
 }

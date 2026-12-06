@@ -93,7 +93,8 @@ func TestLoadBanned(t *testing.T) {
 	for _, bad := range []string{`{`, `[{"why":"y"}]`, `[{"text":"x","bogus":1}]`, `[{"text":"x","allow":[{"files":["["]}]}]`,
 		`[{"text":"x","why":"y"}] garbage`, `null`, `{}`, `[{"text":"x"}]`,
 		`[{"text":"x","why":"y","allow":[{"files":["a"]}]}]`,
-		`[{"text":"x","why":"y","allow":[{"files":["../a"],"why":"z"}]}]`} {
+		`[{"text":"x","why":"y","allow":[{"files":["../a"],"why":"z"}]}]`,
+		`[{"text":"x","why":"y","allow":[{"files":["scripts/"],"why":"z"}]}]`} {
 		if _, err := LoadBanned([]byte(bad)); err == nil {
 			t.Errorf("expected error for %s", bad)
 		}
@@ -192,7 +193,8 @@ func TestLoadPins(t *testing.T) {
 	for _, bad := range []string{`[{"key":"k","value":1}]`, `[{"files":"p","value":1}]`, `[{"files":"[","key":"k","value":1}]`, `x`,
 		`[{"files":"p","key":"k","value":1,"why":"w"}] garbage`, `null`, `{}`, `[{"files":"p","key":"k","value":1}]`,
 		`[{"files":"../x.json","key":"k","value":1,"why":"w"}]`, `[{"files":"a/./b.json","key":"k","value":1,"why":"w"}]`,
-		`[{"files":"//a.json","key":"k","value":1,"why":"w"}]`} {
+		`[{"files":"//a.json","key":"k","value":1,"why":"w"}]`, `[{"files":"config/","key":"k","value":1,"why":"w"}]`,
+		`[{"files":"/","key":"k","value":1,"why":"w"}]`} {
 		if _, err := LoadPins([]byte(bad)); err == nil {
 			t.Errorf("expected error for %s", bad)
 		}
@@ -220,6 +222,17 @@ func TestPinsRootAnchorAndIOError(t *testing.T) {
 	glob := []Pin{{Files: "*.json", Key: "a", Value: "x", Why: "w"}}
 	if v := CheckPins(errFS{pkg(`{"a":"x"}`)}, glob); len(v) != 1 {
 		t.Fatalf("I/O error must be a violation: %+v", v)
+	}
+}
+
+// CheckPins re-validates globs (defence in depth): an invalid glob in a pin
+// that bypassed LoadPins is a violation, not a pin that silently matches nothing.
+func TestCheckPinsInvalidGlobIsViolation(t *testing.T) {
+	for _, g := range []string{"config/", "../package.json", "["} {
+		v := CheckPins(pkg(`{"a":"x"}`), []Pin{{Files: g, Key: "a", Value: "x", Why: "w"}})
+		if len(v) != 1 || v[0].Rule != "pin:a" || !strings.Contains(v[0].Message, "invalid glob") {
+			t.Errorf("%q: %+v", g, v)
+		}
 	}
 }
 

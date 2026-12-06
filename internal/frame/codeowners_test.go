@@ -82,6 +82,17 @@ func TestPatternSemantics(t *testing.T) {
 			t.Errorf("Contains(%q) = %v, want %v", p, got, want)
 		}
 	}
+	// A pattern with an inner slash is anchored at the root even without a
+	// leading slash.
+	d, err := ParseFrame([]byte("# factory:frame-begin\ndocs/build @a\n# factory:frame-end\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{"docs/build": true, "docs/build/out.txt": true, "x/docs/build": false, "x/docs/build/out.txt": false} {
+		if got := d.Contains(p); got != want {
+			t.Errorf("docs/build only: Contains(%q) = %v, want %v", p, got, want)
+		}
+	}
 	g, _ := ParseFrame([]byte("# factory:frame-begin\n* @a\n# factory:frame-end\n"))
 	if !g.Contains("any/thing.txt") {
 		t.Error("* must match everything")

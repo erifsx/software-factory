@@ -97,6 +97,10 @@ func checkGlob(g string) error {
 	if strings.HasPrefix(n, "/") || strings.Contains(n, "//") {
 		return fmt.Errorf("invalid glob %q: empty path segment", g)
 	}
+	if strings.HasSuffix(n, "/") {
+		// Globs match files, never directories: "dir/" would match nothing.
+		return fmt.Errorf("invalid glob %q: trailing \"/\" matches no file (use %q)", g, g+"**")
+	}
 	for _, seg := range strings.Split(n, "/") {
 		if seg == "." || seg == ".." {
 			return fmt.Errorf("invalid glob %q: %q path segment not allowed", g, seg)
@@ -273,6 +277,12 @@ func CheckPins(repo fs.FS, pins []Pin) []Violation {
 	winner := map[k]Pin{}
 	var out []Violation
 	for _, p := range pins {
+		// LoadPins validates globs too; a pin built another way that slipped
+		// past it must still fail loudly, not match nothing.
+		if err := checkGlob(p.Files); err != nil {
+			out = append(out, pinViolation(p, p.Files, err.Error()))
+			continue
+		}
 		files, err := doublestar.Glob(repo, stripRoot(p.Files), doublestar.WithFilesOnly(), doublestar.WithFailOnIOErrors())
 		if err != nil {
 			out = append(out, pinViolation(p, p.Files, fmt.Sprintf("cannot evaluate glob: %v", err)))
