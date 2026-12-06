@@ -10,22 +10,35 @@ on:
 permissions:
   contents: read
 jobs:
-  ci:
+  # Read-only tripwire: frame changes warn here; factory/frame enforces
+  # signatures. It runs in its own job and never runs repository code, so the
+  # pull request cannot tamper with it.
+  frame-tripwire:
+    name: ci-frame-tripwire
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: make verify
       # TODO(1c): replace with pinned release download
-      - if: github.event_name == 'pull_request'
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with: { go-version: stable }
-      - if: github.event_name == 'pull_request'
-        run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
-      # Read-only tripwire: frame changes warn here; factory/frame enforces signatures.
-      - if: github.event_name == 'pull_request'
-        env:
+      - run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - env:
           BASE_REF: ${{ github.base_ref }}
         run: factory frame check --range "origin/${BASE_REF}...HEAD"
+  verify:
+    name: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Profiles (1e) add their toolchain setup here, before make verify.
+      - run: make verify

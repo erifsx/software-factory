@@ -94,6 +94,7 @@ func TestApplyFreshRepo(t *testing.T) {
 		t.Fatalf("missing required: %v", m)
 	}
 	for _, p := range []string{".gitattributes", ".githooks/pre-push", "CLAUDE.md", "docs/factory/break-glass.md",
+		"GNUmakefile", "makefile", ".claude/settings.local.json", ".claude/agents/x.md",
 		"package.json", "pnpm-lock.yaml", "tsconfig.json", "web/eslint.config.mjs", "vitest.config.ts",
 		"playwright.config.ts", ".npmrc"} {
 		if o := f.Owners(p); !reflect.DeepEqual(o, []frame.Owner{{Login: "alice"}}) {
@@ -482,5 +483,87 @@ func TestBreakGlassResidualRisks(t *testing.T) {
 	s := read(t, dir, "docs/factory/break-glass.md")
 	if !strings.Contains(s, "\n## Residual risks\n") || !strings.Contains(s, "Workflows permission") {
 		t.Fatalf("break-glass.md:\n%s", s)
+	}
+	if !strings.Contains(s, "\n## Branch ruleset\n") || !strings.Contains(s, "Require branches to be up to date before merging") ||
+		!strings.Contains(s, "`factory/frame`, `ci` and\n   `ci-frame-tripwire`") {
+		t.Fatalf("break-glass.md ruleset:\n%s", s)
+	}
+}
+
+// jobBlock returns the lines of the job with key id in workflow s, up to the
+// next line indented less than the job's steps (the next job or its comment).
+func jobBlock(t *testing.T, s, id string) string {
+	t.Helper()
+	start := strings.Index(s, "\n  "+id+":\n")
+	if start < 0 {
+		t.Fatalf("no job %q in:\n%s", id, s)
+	}
+	lines := strings.SplitAfter(s[start+1:], "\n")
+	var b strings.Builder
+	b.WriteString(lines[0])
+	for _, l := range lines[1:] {
+		if !strings.HasPrefix(l, "    ") {
+			break
+		}
+		b.WriteString(l)
+	}
+	return b.String()
+}
+
+// The tripwire runs in its own job that never runs repository code, so a PR
+// cannot tamper with it through the Makefile or anything make verify runs.
+func TestCIWorkflowSplitsTripwire(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice"})
+	s := read(t, dir, ".github/workflows/ci.yml")
+	if !strings.Contains(s, "\npermissions:\n  contents: read\n") {
+		t.Errorf("ci.yml lacks top-level read-only permissions:\n%s", s)
+	}
+	trip := jobBlock(t, s, "frame-tripwire")
+	verify := jobBlock(t, s, "verify")
+	if strings.Index(s, trip) > strings.Index(s, verify) {
+		t.Error("frame-tripwire is not the first job")
+	}
+	for _, want := range []string{
+		"\n    name: ci-frame-tripwire\n",
+		"\n    permissions:\n      contents: read\n",
+		"actions/checkout@v4",
+		"fetch-depth: 0",
+		"persist-credentials: false",
+		"/cmd/factory@",
+		`factory frame check --range "origin/${BASE_REF}...HEAD"`,
+	} {
+		if !strings.Contains(trip, want) {
+			t.Errorf("frame-tripwire lacks %q:\n%s", want, trip)
+		}
+	}
+	for _, bad := range []string{"make", "needs:", "./"} {
+		if strings.Contains(trip, bad) {
+			t.Errorf("frame-tripwire contains %q (it must not run repository code):\n%s", bad, trip)
+		}
+	}
+	for _, want := range []string{"\n    name: ci\n", "\n    permissions:\n      contents: read\n", "run: make verify",
+		"# Profiles (1e) add their toolchain setup here, before make verify."} {
+		if !strings.Contains(verify, want) {
+			t.Errorf("verify job lacks %q:\n%s", want, verify)
+		}
+	}
+	if strings.Contains(verify, "factory frame check") {
+		t.Errorf("verify job runs the tripwire:\n%s", verify)
+	}
+}
+
+// frame.yml and frame-verify.yml share one concurrency group per PR, so two
+// verify runs never race to set factory/frame.
+func TestFrameWorkflowsConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice"})
+	const want = "\nconcurrency:\n" +
+		"  group: factory-frame-${{ github.event.pull_request.number || github.event.issue.number }}\n" +
+		"  cancel-in-progress: false\n"
+	for _, w := range []string{"frame.yml", "frame-verify.yml"} {
+		if s := read(t, dir, ".github/workflows/"+w); !strings.Contains(s, want) {
+			t.Errorf("%s lacks the shared concurrency group:\n%s", w, s)
+		}
 	}
 }

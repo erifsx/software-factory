@@ -2,11 +2,40 @@ name: ci
 on:
   pull_request:
   push:
+    branches: [main]
+permissions:
+  contents: read
 jobs:
-  verify:
+  # Read-only tripwire: runs main's trusted build of factory (never the PR's)
+  # and never runs repository code.
+  frame-tripwire:
+    name: ci-frame-tripwire
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go install github.com/erifsx/software-factory/cmd/factory@main
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          # Pre-bootstrap, the base has no frame yet: nothing to check against.
+          if ! git show "origin/${BASE_REF}:.github/CODEOWNERS" 2>/dev/null | grep -q 'factory:frame-begin'; then
+            echo "::notice::frame not bootstrapped on ${BASE_REF} (.github/CODEOWNERS has no factory:frame-begin); skipping the frame check"
+            exit 0
+          fi
+          factory frame check --range "origin/${BASE_REF}...HEAD"
+  verify:
+    name: ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

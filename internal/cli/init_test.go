@@ -107,7 +107,8 @@ func TestInitBootstrap(t *testing.T) {
 	for _, s := range []string{
 		"bootstrap commit created: " + sha + "\n",
 		"push this commit yourself, then apply the branch ruleset:\n",
-		"factory/frame", "ci", `"GitHub Actions"`, "1 approving review", "force pushes", "bypass list",
+		"Require status checks to pass: factory/frame, ci and ci-frame-tripwire, each with its source restricted to the \"GitHub Actions\" app",
+		"Require branches to be up to date before merging", "1 approving review", "force pushes", "bypass list",
 		"Required for factory/frame to be meaningful: automation/agent tokens (including the factory daemon's PAT) must not have the Workflows permission, otherwise a PR can add a workflow that posts a fake factory/frame check.",
 		".github/workflows/**",
 	} {

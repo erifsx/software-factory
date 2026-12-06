@@ -12,6 +12,11 @@ permissions:
   pull-requests: write
   issues: write
   checks: write
+# frame.yml and frame-verify.yml share this group, so two verify runs for
+# the same PR never race to set factory/frame.
+concurrency:
+  group: factory-frame-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
 jobs:
   verify:
     # Never name this job factory/frame: the only check by that name must be

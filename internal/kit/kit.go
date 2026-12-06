@@ -43,6 +43,12 @@ var frameEntries = []string{
 	"/.claude/hooks/",
 	"/AGENTS.md",
 	"/Makefile",
+	// make also reads GNUmakefile and makefile, ahead of Makefile.
+	"/GNUmakefile",
+	"/makefile",
+	// Anything else under .claude/ (such as settings.local.json) can override
+	// the framed settings and hooks.
+	"/.claude/",
 	"/.gitattributes",
 	"/.githooks/",
 	"/CLAUDE.md",

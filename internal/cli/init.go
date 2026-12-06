@@ -179,12 +179,13 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 	}
 	fmt.Fprintf(out, "bootstrap commit created: %s\n", sha)
 	fmt.Fprintln(out, "push this commit yourself, then apply the branch ruleset:")
-	fmt.Fprintln(out, `  1. Require status checks to pass: factory/frame and ci, each with its source restricted to the "GitHub Actions" app`)
-	fmt.Fprintln(out, "  2. Require 1 approving review")
-	fmt.Fprintln(out, "  3. Block force pushes")
-	fmt.Fprintln(out, "  4. Leave the bypass list empty")
-	fmt.Fprintln(out, "  5. Required for factory/frame to be meaningful: automation/agent tokens (including the factory daemon's PAT) must not have the Workflows permission, otherwise a PR can add a workflow that posts a fake factory/frame check.")
-	fmt.Fprintf(out, "  6. On GitHub Team/Enterprise, add a push ruleset restricting .github/workflows/** to the owner (@%s)\n", owner)
+	fmt.Fprintln(out, `  1. Require status checks to pass: factory/frame, ci and ci-frame-tripwire, each with its source restricted to the "GitHub Actions" app`)
+	fmt.Fprintln(out, "  2. Require branches to be up to date before merging")
+	fmt.Fprintln(out, "  3. Require 1 approving review")
+	fmt.Fprintln(out, "  4. Block force pushes")
+	fmt.Fprintln(out, "  5. Leave the bypass list empty")
+	fmt.Fprintln(out, "  6. Required for factory/frame to be meaningful: automation/agent tokens (including the factory daemon's PAT) must not have the Workflows permission, otherwise a PR can add a workflow that posts a fake factory/frame check.")
+	fmt.Fprintf(out, "  7. On GitHub Team/Enterprise, add a push ruleset restricting .github/workflows/** to the owner (@%s)\n", owner)
 	fmt.Fprintln(out, "  See docs/factory/break-glass.md (Residual risks).")
 	return nil
 }

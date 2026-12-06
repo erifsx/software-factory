@@ -17,6 +17,19 @@ ratified, including the one that enrolls new keys. Recover like this:
 Enroll at least two keys per owner (for example 1Password and a Mac hardware
 key) so that losing one key never needs this procedure.
 
+## Branch ruleset
+
+The branch ruleset on the default branch should:
+
+1. Require status checks to pass: `factory/frame`, `ci` and
+   `ci-frame-tripwire`, each with its source restricted to the "GitHub
+   Actions" app.
+2. Require branches to be up to date before merging, so a signature is always
+   checked against the current base.
+3. Require 1 approving review.
+4. Block force pushes.
+5. Leave the bypass list empty.
+
 ## Residual risks
 
 `factory/frame` is a check run that only the "GitHub Actions" app can create,
