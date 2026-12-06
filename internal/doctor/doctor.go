@@ -184,6 +184,10 @@ func signingCheck(env Env) Result {
 	if s := user.Signing.Signer; s != "" {
 		signer = "signer " + s
 	}
+	if user.Signing.Signer == "1password" {
+		return Result{name, Warn, signer + ": agent signer may reuse cached approvals; prefer op",
+			"set signing.signer: op and signing.op_key_ref: op://<vault>/<item> in ~/.config/factory/factory.yaml"}
+	}
 	ref, src, err := userconfig.ResolveOPRef("op", user, getenv)
 	switch {
 	case src == userconfig.SourceMissing && isOP:
