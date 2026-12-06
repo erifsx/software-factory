@@ -321,6 +321,13 @@ any phase ──► factory:blocked (comment explains why + what's needed)
   3. The signature stays valid when later pushes don't touch the frame. It can't be replayed on another PR or base.
 - **Signers.**
   - **1Password:** an Ed25519 SSH key stored in 1Password, used through the 1Password SSH agent socket. 1Password must be set to ask for approval on *every* use; `doctor` checks this as far as it can, and the docs describe it. Approval is biometric or by password.
+  - **Finding from the first live test (2026-12-06): a 1Password signature does not prove a human was present.**
+    - 1Password's default ("Ask approval for each new: application", "Remember key approval: until 1Password locks") reuses an earlier approval for the same app. In the first live test, an agent session on the owner's Mac posted a valid owner signature with no prompt at all.
+    - 1Password has no per-key "approve every use" option. The closest is the account-wide "Ask approval for each new: request" setting, which CI cannot check.
+    - **Direction:**
+      - Support FIDO2 `sk-` keys (for example a YubiKey) as the presence-proving signer. Enroll them in `allowed_signers` without `no-touch-required` (and optionally with `verify-required`), so `ssh-keygen -Y verify` in CI rejects signatures made without a physical touch.
+      - Treat 1Password as a convenience signer, and say so in `doctor`.
+      - Never give a Claude/agent session on the host access to a signer socket; `doctor` and `ratify` warn when run inside an agent session.
   - **Mac hardware:** a Secure Enclave key, for example created with Secretive, or an `sk-ecdsa` key on a FIDO2 security key or passkey. Each signature needs Touch ID or a physical touch.
   - Both produce standard SSH signatures, which are checked against `.factory/allowed_signers` read from the **base branch**.
   - Signing requires being at a Mac (1Password's SSH agent is desktop-only). That's acceptable because frame changes are rare. The review guide says so clearly.
