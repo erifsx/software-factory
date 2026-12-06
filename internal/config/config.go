@@ -2,8 +2,10 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -130,12 +132,27 @@ func Load(repoRoot string) (*Config, error) {
 		return nil, err
 	}
 	c := Default()
-	c.Review.Panel = nil // unset panel follows the effective Enabled list
-	if err := yaml.Unmarshal(data, c); err != nil {
+	// Unset panel and implementer follow the effective Enabled list.
+	c.Review.Panel = nil
+	c.Agents.Implementer = Implementer{}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parse .factory/config.yaml: %w", err)
 	}
 	if c.Review.Panel == nil {
 		c.Review.Panel = slices.Clone(c.Agents.Enabled)
+	}
+	imp := &c.Agents.Implementer
+	if imp.Default == "" && len(c.Agents.Enabled) > 0 {
+		imp.Default = c.Agents.Enabled[0]
+	}
+	if imp.Fallback == nil {
+		for _, a := range c.Agents.Enabled {
+			if a != imp.Default {
+				imp.Fallback = append(imp.Fallback, a)
+			}
+		}
 	}
 	return c, nil
 }

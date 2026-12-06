@@ -81,16 +81,24 @@ func TestLoadMergesOverDefaults(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	cases := map[string]func(*Config){
-		"unknown agent":     func(c *Config) { c.Agents.Enabled = []string{"gpt"} },
-		"panel not enabled": func(c *Config) { c.Agents.Enabled = []string{"claude"}; c.Review.Panel = []string{"codex"} },
-		"implementer not enabled": func(c *Config) {
-			c.Agents.Enabled = []string{"codex"}
-			c.Review.Panel = []string{"codex"}
-			c.Agents.Implementer.Default = "claude"
+		"unknown agent": func(c *Config) { c.Agents.Enabled = append(c.Agents.Enabled, "gpt") },
+		"panel not enabled": func(c *Config) {
+			c.Agents.Enabled = []string{"claude", "codex", "opencode"}
+			c.Agents.Implementer.Fallback = []string{"codex", "opencode"}
+			c.Review.Panel = []string{"claude", "bob"}
 		},
-		"fallback not enabled": func(c *Config) { c.Agents.Implementer.Fallback = []string{"gpt"} },
-		"bad github auth":      func(c *Config) { c.GitHub.Auth = "oauth" },
-		"bad sandbox":          func(c *Config) { c.Runner.Sandbox = "vm" },
+		"implementer not enabled": func(c *Config) {
+			c.Agents.Enabled = []string{"codex", "bob", "opencode"}
+			c.Review.Panel = []string{"codex"}
+			c.Agents.Implementer.Fallback = []string{"codex"}
+		},
+		"fallback not enabled": func(c *Config) {
+			c.Agents.Enabled = []string{"claude", "codex"}
+			c.Review.Panel = []string{"claude"}
+			c.Agents.Implementer.Fallback = []string{"bob"}
+		},
+		"bad github auth": func(c *Config) { c.GitHub.Auth = "oauth" },
+		"bad sandbox":     func(c *Config) { c.Runner.Sandbox = "vm" },
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -100,6 +108,29 @@ func TestValidate(t *testing.T) {
 				t.Error("expected error")
 			}
 		})
+	}
+}
+
+func TestLoadEnabledOnlyIsValid(t *testing.T) {
+	c, err := Load(writeConfig(t, "agents:\n  enabled: [opencode, bob]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	if c.Agents.Implementer.Default != "opencode" || !reflect.DeepEqual(c.Agents.Implementer.Fallback, []string{"bob"}) {
+		t.Errorf("implementer = %+v", c.Agents.Implementer)
+	}
+	if !reflect.DeepEqual(c.Review.Panel, []string{"opencode", "bob"}) {
+		t.Errorf("panel = %v", c.Review.Panel)
+	}
+}
+
+func TestLoadUnknownKey(t *testing.T) {
+	_, err := Load(writeConfig(t, "review:\n  review_fix_round: 5\n"))
+	if err == nil || !strings.Contains(err.Error(), "config.yaml") || !strings.Contains(err.Error(), "review_fix_round") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
