@@ -30,7 +30,7 @@ func TestDockerArgsExact(t *testing.T) {
 	}
 	got := d.Args(s, "/tmp/envdir/env")
 	want := []string{
-		"run", "--rm", "--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "501:20",
+		"run", "--rm", "--init", "--pull=never", "--pids-limit", "4096", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "501:20",
 		"--env-file", "/tmp/envdir/env", "-v", "/wt:/work", "-v", "/scr:/scratch", "-w", "/work",
 		"-e", "HOME=/scratch", "factory-agent:1", "claude", "-p", "hello",
 	}

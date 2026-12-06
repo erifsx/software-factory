@@ -1,6 +1,7 @@
 package task
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -79,7 +80,8 @@ type fakeAgent struct{}
 
 func (fakeAgent) Name() string { return "claude" }
 func (fakeAgent) Command(r agent.Request) []string {
-	return []string{"fake-agent", string(r.Mode), r.Prompt}
+	return []string{"fake-agent", string(r.Mode), r.Prompt,
+		"turns=" + strconv.Itoa(r.MaxTurns), "cost=" + strconv.FormatFloat(r.MaxCostUSD, 'f', -1, 64)}
 }
 func (fakeAgent) Parse(stdout []byte) (agent.Result, error) {
 	var v struct {
@@ -100,14 +102,15 @@ func (fakeAgent) Parse(stdout []byte) (agent.Result, error) {
 type hook func(t *testing.T, s sandbox.Spec) (stdout string, exit int)
 
 type fakeRunner struct {
-	t     *testing.T
-	host  bool
-	roots []string
-	specs []sandbox.Spec
-	hooks map[string]hook
+	t *testing.T
+	// isolated is what Isolated reports; fakes default to non-isolated.
+	isolated bool
+	roots    []string
+	specs    []sandbox.Spec
+	hooks    map[string]hook
 }
 
-func (f *fakeRunner) Isolated() bool { return !f.host }
+func (f *fakeRunner) Isolated() bool { return f.isolated }
 
 func (f *fakeRunner) Run(_ context.Context, s sandbox.Spec) (sandbox.Result, error) {
 	f.specs = append(f.specs, s)
@@ -211,7 +214,7 @@ func newHarness(t *testing.T, body string) *harness {
 	h := &harness{t: t, repoDir: repoDir, stateDir: filepath.Join(root, "state"), gh: github.NewFake(), red: redact.New()}
 	h.gh.AddIssue(repo, github.Issue{Number: 7, Title: "Add X", Body: body, Author: "alice", State: "open"})
 	h.gh.SetPermission(repo, "alice", "write")
-	h.runner = &fakeRunner{t: t, roots: []string{filepath.Join(h.stateDir, "factory")}, hooks: defaultHooks()}
+	h.runner = &fakeRunner{t: t, isolated: true, roots: []string{filepath.Join(h.stateDir, "factory")}, hooks: defaultHooks()}
 	resolver := &creds.Resolver{Red: h.red, Run: func(_ context.Context, args ...string) ([]byte, error) {
 		h.opCalls++
 		switch args[len(args)-1] {
@@ -696,7 +699,7 @@ func TestTaskMissingCredential(t *testing.T) {
 func TestTaskSandboxSelection(t *testing.T) {
 	// The default is the container sandbox: a non-isolated runner is refused.
 	h := newHarness(t, goodBody)
-	h.runner.host = true
+	h.runner.isolated = false
 	if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "isolated") {
 		t.Fatalf("err %v", err)
 	}
@@ -704,7 +707,7 @@ func TestTaskSandboxSelection(t *testing.T) {
 
 	// An explicit host sandbox works and warns in the run log.
 	h = newHarness(t, goodBody)
-	h.runner.host = true
+	h.runner.isolated = false
 	h.opts.Sandbox = "host"
 	out, err := h.run()
 	if err != nil {
@@ -729,9 +732,8 @@ func TestTaskNoCommits(t *testing.T) {
 	if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "no commits") {
 		t.Fatalf("err %v", err)
 	}
-	if len(h.pushes) != 0 {
-		t.Error("pushed an empty branch")
-	}
+	// Checked in the quarantine: no branch ref ever reaches RepoDir.
+	h.assertNotPushed()
 }
 
 func TestParseEnvTemplate(t *testing.T) {
@@ -739,7 +741,7 @@ func TestParseEnvTemplate(t *testing.T) {
 	if err != nil || len(got) != 2 || got["A"] != "op://v/i/f" || got["B_2"] != "op://v/i/s/f" {
 		t.Fatalf("%v %v", got, err)
 	}
-	for _, bad := range []string{"A=plain-secret\n", "nokey\n", "1A=op://v/i/f\n", "A=op://v/i/f\nA=op://v/i/g\n", "FACTORY_RUN=op://v/i/f\n"} {
+	for _, bad := range []string{"A=plain-secret\n", "nokey\n", "1A=op://v/i/f\n", "A=op://v/i/f\nA=op://v/i/g\n", "FACTORY_RUN=op://v/i/f\n", "HOME=op://v/i/f\n", "PATH=op://v/i/f\n"} {
 		_, err := parseEnvTemplate(bad)
 		if err == nil {
 			t.Errorf("accepted %q", bad)
@@ -1115,4 +1117,118 @@ func TestTaskBobUnavailable(t *testing.T) {
 		t.Fatalf("configured bob: err %v", err)
 	}
 	h.assertNothingStarted()
+}
+
+func TestTaskBudgetsArePerRun(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.setOriginConfig(repoConfig + "  max_cost_usd: 1\n")
+	if _, err := h.run(); err != nil {
+		t.Fatal(err)
+	}
+	// The plan phase used 3 turns and $0.25 (agentJSON).
+	plan, _ := h.runner.spec("plan")
+	impl, _ := h.runner.spec("implement")
+	if got := strings.Join(plan.Cmd[3:], " "); got != "turns=50 cost=1" {
+		t.Errorf("plan budget %q", got)
+	}
+	if got := strings.Join(impl.Cmd[3:], " "); got != "turns=47 cost=0.75" {
+		t.Errorf("implement budget %q", got)
+	}
+
+	// A plan that uses the whole budget stops the run before implement.
+	h = newHarness(t, goodBody)
+	h.runner.hooks["plan"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		b, _ := json.Marshal(map[string]any{"summary": "planned", "turns": 50})
+		return string(b), 0
+	}
+	if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("err %v", err)
+	}
+	if _, ok := h.runner.spec("implement"); ok {
+		t.Error("implement ran with no budget left")
+	}
+}
+
+func TestTaskFrameCheckErrorRefusesPush(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		tgit(t, s.Worktree, "rm", "-q", ".github/CODEOWNERS")
+		tgit(t, s.Worktree, "commit", "-q", "-m", "drop codeowners")
+		return agentJSON("done"), 0
+	}
+	_, err := h.run()
+	if err == nil || !strings.Contains(err.Error(), "frame check failed: ") {
+		t.Fatalf("err %v", err)
+	}
+	h.assertNotPushed()
+}
+
+func TestTaskSecretOnMergedSideBranchRefused(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		wt := s.Worktree
+		tgit(t, wt, "checkout", "-q", "-b", "side")
+		commitIn(t, wt, "leak.txt", "token="+s.Env["CLAUDE_CODE_OAUTH_TOKEN"]+"\n")
+		tgit(t, wt, "checkout", "-q", "factory/7-add-x")
+		commitIn(t, wt, "hello.txt", "hello\n")
+		// The merge result drops the secret; the side branch still holds it.
+		tgit(t, wt, "merge", "-q", "--no-ff", "--no-commit", "side")
+		tgit(t, wt, "rm", "-q", "-f", "leak.txt")
+		tgit(t, wt, "commit", "-q", "-m", "merge side without the leak")
+		if strings.Contains(tgit(t, wt, "ls-tree", "-r", "HEAD"), "leak.txt") {
+			t.Fatal("setup: leak.txt still in the merge result")
+		}
+		return agentJSON("done"), 0
+	}
+	_, err := h.run()
+	if err == nil || !strings.Contains(err.Error(), "a registered secret appears in the branch; refusing to push") {
+		t.Fatalf("err %v", err)
+	}
+	h.assertNotPushed()
+}
+
+func TestCheckClone(t *testing.T) {
+	mk := func(t *testing.T) string {
+		d := t.TempDir()
+		for _, sub := range []string{".git/objects/info", ".git/refs"} {
+			if err := os.MkdirAll(filepath.Join(d, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return d
+	}
+	if err := checkClone(mk(t)); err != nil {
+		t.Fatalf("clean clone refused: %v", err)
+	}
+	for name, spoil := range map[string]func(t *testing.T, d string){
+		"commondir": func(t *testing.T, d string) { put(t, d, ".git/commondir", "/elsewhere\n") },
+		"objects symlink": func(t *testing.T, d string) {
+			_ = os.RemoveAll(filepath.Join(d, ".git/objects"))
+			if err := os.Symlink(t.TempDir(), filepath.Join(d, ".git/objects")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"refs symlink": func(t *testing.T, d string) {
+			_ = os.RemoveAll(filepath.Join(d, ".git/refs"))
+			if err := os.Symlink(t.TempDir(), filepath.Join(d, ".git/refs")); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := mk(t)
+			spoil(t, d)
+			if err := checkClone(d); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestScanBatchRefusesHugeObjects(t *testing.T) {
+	in := "0123456789abcdef0123456789abcdef01234567 blob 104857601\n"
+	_, err := scanBatch(bufio.NewReader(strings.NewReader(in)), 1, func(string) bool { return false })
+	if err == nil || !strings.Contains(err.Error(), "object too large to scan; refusing to push") {
+		t.Fatalf("err %v", err)
+	}
 }

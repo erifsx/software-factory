@@ -93,11 +93,12 @@ type fakeRunner struct {
 	files   map[string]string
 	exit    int
 	timeout bool
-	host    bool // Isolated() reports !host
-	got     sandbox.Spec
+	// isolated is what Isolated reports; fakes default to non-isolated.
+	isolated bool
+	got      sandbox.Spec
 }
 
-func (f *fakeRunner) Isolated() bool { return !f.host }
+func (f *fakeRunner) Isolated() bool { return f.isolated }
 
 func (f *fakeRunner) Run(_ context.Context, s sandbox.Spec) (sandbox.Result, error) {
 	f.got = s
@@ -144,9 +145,10 @@ func TestRunBlocked(t *testing.T) {
 	r.Log = &log
 	r.Name = "factory-run-plan"
 	f := &fakeRunner{
-		stdout: string(readFixture(t, "claude.json")),
-		stderr: "warning on stderr\n",
-		files:  map[string]string{".factory-run/blocked.md": "need the API schema\n"},
+		isolated: true,
+		stdout:   string(readFixture(t, "claude.json")),
+		stderr:   "warning on stderr\n",
+		files:    map[string]string{".factory-run/blocked.md": "need the API schema\n"},
 	}
 	res, err := Run(context.Background(), a, f, r)
 	if err != nil {
@@ -188,7 +190,7 @@ func TestRunNotBlocked(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := Run(context.Background(), a, &fakeRunner{stdout: string(readFixture(t, "claude.json"))}, r)
+	res, err := Run(context.Background(), a, &fakeRunner{isolated: true, stdout: string(readFixture(t, "claude.json"))}, r)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -204,9 +206,9 @@ func TestRunBlockedSymlinkNotFollowed(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("host secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeRunner{stdout: string(readFixture(t, "claude.json"))}
+	f := &fakeRunner{isolated: true, stdout: string(readFixture(t, "claude.json"))}
 	// The "agent" plants a symlink pointing outside the worktree.
-	f2 := runnerFunc(func(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
+	f2 := funcRunner{isolated: true, run: func(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
 		dir := filepath.Join(s.Worktree, ".factory-run")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return sandbox.Result{}, err
@@ -215,7 +217,7 @@ func TestRunBlockedSymlinkNotFollowed(t *testing.T) {
 			return sandbox.Result{}, err
 		}
 		return f.Run(ctx, s)
-	})
+	}}
 	res, err := Run(context.Background(), a, f2, r)
 	if strings.Contains(res.Blocked, "host secret") {
 		t.Fatalf("followed a symlink out of the worktree: %q", res.Blocked)
@@ -225,17 +227,22 @@ func TestRunBlockedSymlinkNotFollowed(t *testing.T) {
 	}
 }
 
-type runnerFunc func(context.Context, sandbox.Spec) (sandbox.Result, error)
-
-func (f runnerFunc) Run(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
-	return f(ctx, s)
+// funcRunner runs a function; like fakeRunner it is non-isolated unless
+// isolated is set.
+type funcRunner struct {
+	run      func(context.Context, sandbox.Spec) (sandbox.Result, error)
+	isolated bool
 }
 
-func (f runnerFunc) Isolated() bool { return true }
+func (f funcRunner) Run(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
+	return f.run(ctx, s)
+}
+
+func (f funcRunner) Isolated() bool { return f.isolated }
 
 func TestRunTimeout(t *testing.T) {
 	a, _ := Get("claude")
-	res, err := Run(context.Background(), a, &fakeRunner{timeout: true}, baseRequest(t))
+	res, err := Run(context.Background(), a, &fakeRunner{isolated: true, timeout: true}, baseRequest(t))
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("err = %v, want timeout", err)
 	}
@@ -246,7 +253,7 @@ func TestRunTimeout(t *testing.T) {
 
 func TestRunParseError(t *testing.T) {
 	a, _ := Get("claude")
-	res, err := Run(context.Background(), a, &fakeRunner{stdout: "boom", exit: 3}, baseRequest(t))
+	res, err := Run(context.Background(), a, &fakeRunner{isolated: true, stdout: "boom", exit: 3}, baseRequest(t))
 	if err == nil || !strings.Contains(err.Error(), "exit 3") {
 		t.Fatalf("err = %v, want parse error naming the exit code", err)
 	}
@@ -265,16 +272,16 @@ func TestRunValidates(t *testing.T) {
 		mut    func(*Request)
 		want   string
 	}{
-		{"bob on host", bob, &fakeRunner{host: true}, func(r *Request) { r.Sandbox = SandboxHost }, "bob requires the container sandbox"},
-		{"unknown sandbox", claude, &fakeRunner{}, func(r *Request) { r.Sandbox = "" }, "sandbox"},
+		{"bob on host", bob, &fakeRunner{}, func(r *Request) { r.Sandbox = SandboxHost }, "bob requires the container sandbox"},
+		{"unknown sandbox", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Sandbox = "" }, "sandbox"},
 		{"container flags on host runner", claude, sandbox.HostRunner{}, func(r *Request) {}, "not isolated"},
-		{"container flags on non-isolated fake", claude, &fakeRunner{host: true}, func(r *Request) {}, "not isolated"},
+		{"container flags on non-isolated fake", claude, &fakeRunner{}, func(r *Request) {}, "not isolated"},
 		{"host flags in docker", claude, sandbox.DockerRunner{}, func(r *Request) { r.Sandbox = SandboxHost }, "isolated"},
-		{"host flags on isolated fake", claude, &fakeRunner{}, func(r *Request) { r.Sandbox = SandboxHost }, "isolated"},
-		{"dash model", claude, &fakeRunner{}, func(r *Request) { r.Model = "--dangerously-skip-permissions" }, "model"},
-		{"empty prompt", claude, &fakeRunner{}, func(r *Request) { r.Prompt = "" }, "prompt"},
-		{"dash prompt", claude, &fakeRunner{}, func(r *Request) { r.Prompt = "--help" }, "prompt"},
-		{"no worktree", claude, &fakeRunner{}, func(r *Request) { r.Worktree = "" }, "worktree"},
+		{"host flags on isolated fake", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Sandbox = SandboxHost }, "isolated"},
+		{"dash model", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Model = "--dangerously-skip-permissions" }, "model"},
+		{"empty prompt", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Prompt = "" }, "prompt"},
+		{"dash prompt", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Prompt = "--help" }, "prompt"},
+		{"no worktree", claude, &fakeRunner{isolated: true}, func(r *Request) { r.Worktree = "" }, "worktree"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -384,8 +391,8 @@ func TestPromptOverrideSymlinkEscape(t *testing.T) {
 func TestRunBlockedFIFO(t *testing.T) {
 	a, _ := Get("claude")
 	r := baseRequest(t)
-	f := &fakeRunner{stdout: string(readFixture(t, "claude.json"))}
-	fifo := runnerFunc(func(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
+	f := &fakeRunner{isolated: true, stdout: string(readFixture(t, "claude.json"))}
+	fifo := funcRunner{isolated: true, run: func(ctx context.Context, s sandbox.Spec) (sandbox.Result, error) {
 		dir := filepath.Join(s.Worktree, ".factory-run")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return sandbox.Result{}, err
@@ -394,7 +401,7 @@ func TestRunBlockedFIFO(t *testing.T) {
 			return sandbox.Result{}, err
 		}
 		return f.Run(ctx, s)
-	})
+	}}
 	done := make(chan struct{})
 	var res Result
 	var err error
@@ -421,7 +428,7 @@ func TestRunStdoutCapKeepsTail(t *testing.T) {
 	defer func() { maxStdout = old }()
 	a, _ := Get("claude")
 	noise := strings.Repeat(`{"type":"assistant","message":"`+strings.Repeat("z", 100)+`"}`+"\n", 200)
-	f := &fakeRunner{stdout: noise + string(readFixture(t, "claude.json"))}
+	f := &fakeRunner{isolated: true, stdout: noise + string(readFixture(t, "claude.json"))}
 	res, err := Run(context.Background(), a, f, baseRequest(t))
 	if err != nil || res.Summary != "done" {
 		t.Fatalf("Run: %+v %v", res, err)

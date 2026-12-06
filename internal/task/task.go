@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -338,6 +339,8 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	data := agent.PromptData{Repo: o.Repo, Issue: o.Issue, Title: r.iss.Title, Body: r.iss.Body,
 		Branch: r.branch, PlanPath: planPath, VerifyCommand: cfg.Verify.Command}
 	var summary string
+	// The turn and cost caps are per run: implement gets what plan left.
+	turns, cost := cfg.Budgets.MaxTurns, cfg.Budgets.MaxCostUSD
 	for _, mode := range []agent.Mode{agent.ModePlan, agent.ModeImplement} {
 		prompt, err := agent.Prompt(mode, promptsBase, data)
 		if err != nil {
@@ -345,7 +348,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		}
 		res, err := r.agentPhase(runCtx, ag, agent.Request{
 			Mode: mode, Prompt: prompt, Worktree: wt, Scratch: r.scratch, Env: agentEnv,
-			Model: ac.Model, MaxTurns: cfg.Budgets.MaxTurns, MaxCostUSD: cfg.Budgets.MaxCostUSD,
+			Model: ac.Model, MaxTurns: turns, MaxCostUSD: cost,
 			Timeout: remaining(), Image: image, Name: containerName(r.out.RunID, string(mode)), Sandbox: r.kind,
 		})
 		if res.Blocked != "" {
@@ -361,6 +364,12 @@ func (r *run) execute(ctx context.Context, wt string) error {
 				mode, name, res.ExitCode, StripControl(res.Subtype), truncate(StripControl(d.Red.String(res.Summary)), 500))
 		}
 		summary = res.Summary
+		if mode == agent.ModePlan {
+			var err error
+			if turns, cost, err = leftover(cfg.Budgets, res); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Record the branch tip the agents produced, read through a fetch into
@@ -386,26 +395,34 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	if after != tipSHA {
 		return errors.New("verify changed the branch; refusing to push")
 	}
-	// Scan every new object in the quarantine; only a clean tip enters RepoDir.
-	if err := r.scanSecrets(ctx, tipSHA); err != nil {
-		r.dropQuarantine()
+	baseSHA, err := revParse(ctx, gitIn(o.RepoDir), "origin/"+r.base)
+	if err != nil {
 		return err
 	}
-	if err := r.importBranch(ctx, tipSHA); err != nil {
-		return err
-	}
-	n, err := git(ctx, o.RepoDir, "rev-list", "--count", "origin/"+r.base+".."+r.branch)
+	// Count in the quarantine, so a run without commits leaves no ref.
+	n, err := r.qgit(ctx, "rev-list", "--count", tipSHA, "^"+baseSHA)
 	if err != nil {
 		return fmt.Errorf("count commits: %w", err)
 	}
 	if strings.TrimSpace(n) == "0" {
 		return fmt.Errorf("no commits on %s beyond origin/%s; nothing to push", r.branch, r.base)
 	}
+	// Scan every new object in the quarantine; only a clean tip enters RepoDir.
+	if err := r.scanSecrets(ctx, tipSHA, baseSHA); err != nil {
+		r.dropQuarantine()
+		return err
+	}
+	if err := r.importBranch(ctx, tipSHA); err != nil {
+		return err
+	}
 	rep, ferr := frame.Check(o.RepoDir, gitdiff.Range, "origin/"+r.base+"..."+r.branch)
 	r.rec.FrameChanges, r.rec.Violations = rep.FrameChanges, rep.Violations
 	if ferr != nil {
+		// Without a frame report the PR could hide frame changes: refuse,
+		// and drop the imported branch (the clone is kept).
 		r.rec.FrameError = ferr.Error()
-		r.warn("frame check failed: " + ferr.Error())
+		r.dropImported()
+		return fmt.Errorf("frame check failed: %v", ferr)
 	}
 	for _, p := range rep.FrameChanges {
 		r.warn("frame change: " + display(d.Red.String(p)))
@@ -418,7 +435,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	if err := d.Push(ctx, o.RepoDir, r.branch); err != nil {
 		return fmt.Errorf("push %s: %w", r.branch, err)
 	}
-	body := prBody(o.Issue, planPath, r.out.Phases, rep, ferr, d.Red.String(summary), r.out.RunID, d.Red.String)
+	body := prBody(o.Issue, planPath, r.out.Phases, rep, nil, d.Red.String(summary), r.out.RunID, d.Red.String)
 	pr, err := d.GH.CreatePR(o.Repo, r.branch, r.base, d.Red.String(r.iss.Title), d.Red.String(body), true)
 	if err != nil {
 		return fmt.Errorf("create PR (branch %s is pushed): %w", r.branch, err)
@@ -426,6 +443,25 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	r.out.PR = pr
 	r.logf("opened draft PR #%d; worktree kept at %s", pr, wt)
 	return nil
+}
+
+// leftover returns the turn and cost caps left after the plan phase used
+// res.Turns and res.CostUSD (each only when reported). A zero cap stays
+// unlimited; a used-up cap is an error.
+func leftover(b config.Budgets, res agent.Result) (int, float64, error) {
+	turns, cost := b.MaxTurns, b.MaxCostUSD
+	if turns > 0 && res.Turns > 0 {
+		if turns -= res.Turns; turns <= 0 {
+			return 0, 0, fmt.Errorf("budget: the plan phase used %d of the run's %d turns; none left to implement", res.Turns, b.MaxTurns)
+		}
+	}
+	if cost > 0 && res.CostUSD > 0 {
+		if cost -= res.CostUSD; cost <= 0 {
+			return 0, 0, fmt.Errorf("budget: the plan phase used $%.2f of the run's $%.2f; none left to implement", res.CostUSD, b.MaxCostUSD)
+		}
+		cost = math.Round(cost*1e6) / 1e6
+	}
+	return turns, cost, nil
 }
 
 // baseConfig reads .factory/config.yaml from origin/<base> in repoDir.
@@ -443,12 +479,21 @@ func baseConfig(ctx context.Context, repoDir, base string) (*config.Config, erro
 
 func (r *run) importRef(name string) string { return "refs/factory/" + name }
 
-// checkClone refuses a clone whose .git is not a real directory or that
-// borrows objects through alternates.
+// checkClone refuses a clone whose .git is not a real directory, that
+// borrows objects through alternates or shares a common dir (commondir), or
+// whose objects or refs are symlinks.
 func checkClone(clone string) error {
 	fi, err := os.Lstat(filepath.Join(clone, ".git"))
 	if err != nil || !fi.IsDir() {
 		return errors.New("import: the task clone's .git is not a directory; refusing to import")
+	}
+	if _, err := os.Lstat(filepath.Join(clone, ".git", "commondir")); !errors.Is(err, fs.ErrNotExist) {
+		return errors.New("import: the task clone has .git/commondir; refusing to import")
+	}
+	for _, d := range []string{"objects", "refs"} {
+		if fi, err := os.Lstat(filepath.Join(clone, ".git", d)); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("import: the task clone's .git/%s is a symlink; refusing to import", d)
+		}
 	}
 	for _, alt := range []string{"objects/info/alternates", "objects/info/http-alternates"} {
 		if _, err := os.Lstat(filepath.Join(clone, ".git", filepath.FromSlash(alt))); !errors.Is(err, fs.ErrNotExist) {
@@ -477,7 +522,7 @@ func (r *run) ensureQuarantine(ctx context.Context) (string, error) {
 		return r.quarantine, nil
 	}
 	q := filepath.Join(r.runDir, "import.git")
-	if _, err := git(ctx, r.runDir, "init", "--quiet", "--bare", "--", q); err != nil {
+	if _, err := gitRun(ctx, nil, "init", "--quiet", "--bare", "--", q); err != nil {
 		return "", fmt.Errorf("import quarantine: %w", err)
 	}
 	r.quarantine = q
@@ -492,7 +537,7 @@ func (r *run) ensureQuarantine(ctx context.Context) (string, error) {
 	if err := os.WriteFile(alt, []byte(filepath.Join(strings.TrimSpace(common), "objects")+"\n"), 0o600); err != nil {
 		return "", fmt.Errorf("import quarantine: %w", err)
 	}
-	if _, err := git(ctx, q, "config", "core.hooksPath", "/dev/null"); err != nil {
+	if _, err := r.qgit(ctx, "config", "core.hooksPath", "/dev/null"); err != nil {
 		return "", fmt.Errorf("import quarantine: %w", err)
 	}
 	return q, nil
@@ -528,15 +573,15 @@ func (r *run) snapshot(ctx context.Context, clone, label string, checkHead bool)
 	if checkHead {
 		refspecs = append(refspecs, "+HEAD:"+r.importRef(label+"-head"))
 	}
-	if _, err := git(ctx, q, importFetch(clone, refspecs...)...); err != nil {
+	if _, err := r.qgit(ctx, importFetch(clone, refspecs...)...); err != nil {
 		return "", fmt.Errorf("import %s from the task clone: %w", r.branch, err)
 	}
-	tip, err := revParse(ctx, q, tmp)
+	tip, err := revParse(ctx, gitAt(q), tmp)
 	if err != nil {
 		return "", err
 	}
 	if checkHead {
-		head, err := revParse(ctx, q, r.importRef(label+"-head"))
+		head, err := revParse(ctx, gitAt(q), r.importRef(label+"-head"))
 		if err != nil {
 			return "", err
 		}
@@ -547,8 +592,10 @@ func (r *run) snapshot(ctx context.Context, clone, label string, checkHead bool)
 	return tip, nil
 }
 
-func revParse(ctx context.Context, repoDir, ref string) (string, error) {
-	out, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+// revParse resolves ref to a commit in the repo that loc selects
+// (gitIn(dir) or gitAt(gitDir)).
+func revParse(ctx context.Context, loc []string, ref string) (string, error) {
+	out, err := gitRun(ctx, loc, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", fmt.Errorf("import: %w", err)
 	}
@@ -564,19 +611,26 @@ func (r *run) importBranch(ctx context.Context, sha string) error {
 		return fmt.Errorf("import: branch %s already exists in %s; refusing to overwrite it", r.branch, r.o.RepoDir)
 	}
 	accepted := r.importRef("accepted")
-	if _, err := git(ctx, r.quarantine, "update-ref", accepted, sha); err != nil {
+	if _, err := r.qgit(ctx, "update-ref", accepted, sha); err != nil {
 		return fmt.Errorf("import: %w", err)
 	}
 	branchRef := "refs/heads/" + r.branch
 	if _, err := git(ctx, r.o.RepoDir, importFetch(r.quarantine, accepted+":"+branchRef)...); err != nil {
 		return fmt.Errorf("import %s: %w", r.branch, err)
 	}
-	if got, err := revParse(ctx, r.o.RepoDir, branchRef); err != nil || got != sha {
-		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", branchRef)
+	if got, err := revParse(ctx, gitIn(r.o.RepoDir), branchRef); err != nil || got != sha {
+		r.dropImported()
 		return fmt.Errorf("import: %s is not at the scanned commit %s", r.branch, sha)
 	}
 	r.logf("imported %s at %s from the task clone", r.branch, sha)
 	return nil
+}
+
+// dropImported deletes the imported branch from RepoDir.
+func (r *run) dropImported() {
+	if _, err := git(context.Background(), r.o.RepoDir, "update-ref", "-d", "refs/heads/"+r.branch); err != nil {
+		r.warn(fmt.Sprintf("imported branch %s was not deleted: %v", r.branch, err))
+	}
 }
 
 // scanSecrets refuses a branch in which any new object holds a registered
@@ -586,13 +640,9 @@ func (r *run) importBranch(ctx context.Context, sha string) error {
 // quarantine. A secret
 // committed and later deleted or renamed away is still caught. Objects are
 // read with cat-file --batch (no filters, textconv or external drivers).
-func (r *run) scanSecrets(ctx context.Context, tip string) error {
+func (r *run) scanSecrets(ctx context.Context, tip, base string) error {
 	refused := errors.New("a registered secret appears in the branch; refusing to push")
-	base, err := revParse(ctx, r.o.RepoDir, "origin/"+r.base)
-	if err != nil {
-		return fmt.Errorf("secret scan: %w", err)
-	}
-	list, err := git(ctx, r.quarantine, "rev-list", "--objects", tip, "^"+base)
+	list, err := r.qgit(ctx, "rev-list", "--objects", tip, "^"+base)
 	if err != nil {
 		return fmt.Errorf("secret scan: %w", err)
 	}
@@ -609,7 +659,7 @@ func (r *run) scanSecrets(ctx context.Context, tip string) error {
 		shas.WriteString(sha + "\n")
 		n++
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", r.quarantine, "cat-file", "--batch")
+	cmd := exec.CommandContext(ctx, "git", "--git-dir="+r.quarantine, "cat-file", "--batch")
 	cmd.Stdin = &shas
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -634,6 +684,10 @@ func (r *run) scanSecrets(ctx context.Context, tip string) error {
 	return nil
 }
 
+// maxScanObject is the largest object scanSecrets reads (100 MiB); a larger
+// one refuses the push.
+const maxScanObject = 100 << 20
+
 // scanBatch reads n objects of `git cat-file --batch` output and reports
 // whether contains matched any object's content.
 func scanBatch(br *bufio.Reader, n int, contains func(string) bool) (bool, error) {
@@ -649,6 +703,9 @@ func scanBatch(br *bufio.Reader, n int, contains func(string) bool) (bool, error
 		size, err := strconv.ParseInt(f[2], 10, 64)
 		if err != nil || size < 0 {
 			return false, fmt.Errorf("cat-file: bad size in %q", strings.TrimSpace(header))
+		}
+		if size > maxScanObject {
+			return false, errors.New("object too large to scan; refusing to push")
 		}
 		body := make([]byte, size+1) // content plus the trailing newline
 		if _, err := io.ReadFull(br, body); err != nil {
@@ -963,7 +1020,7 @@ func parseEnvTemplate(s string) (map[string]string, error) {
 		switch {
 		case !ok || !envNameRE.MatchString(k):
 			return nil, fmt.Errorf("%s line %d: want NAME=op://<vault>/<item>/<field>", envTplPath, i+1)
-		case k == "FACTORY_RUN" || k == "HOME" || k == "PATH":
+		case userconfig.IsReservedEnv(k):
 			return nil, fmt.Errorf("%s line %d: %s is reserved", envTplPath, i+1, k)
 		case !userconfig.ValidOPFieldRef(v):
 			return nil, fmt.Errorf("%s line %d: %s must be an op://<vault>/<item>/<field> reference; plain values are not allowed", envTplPath, i+1, k)
@@ -1026,7 +1083,22 @@ func copyPrompts(wt, dst string) error {
 }
 
 func git(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	return gitRun(ctx, gitIn(dir), args...)
+}
+
+// gitIn runs git in the work tree or repo at dir; gitAt names a bare
+// repo's git dir directly, so no repository discovery happens.
+func gitIn(dir string) []string    { return []string{"-C", dir} }
+func gitAt(gitDir string) []string { return []string{"--git-dir=" + gitDir} }
+
+// qgit runs git on the import quarantine.
+func (r *run) qgit(ctx context.Context, args ...string) (string, error) {
+	return gitRun(ctx, gitAt(r.quarantine), args...)
+}
+
+// gitRun runs git with the loc arguments (see gitIn and gitAt) before args.
+func gitRun(ctx context.Context, loc []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append(slices.Clone(loc), args...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

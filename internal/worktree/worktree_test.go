@@ -122,9 +122,11 @@ func TestCreateRemove(t *testing.T) {
 			t.Errorf("%s = %q", k, got)
 		}
 	}
-	// The source repo is untouched: no worktree, no new branch.
-	if strings.Contains(git(t, repo, "worktree", "list"), p) || strings.Contains(git(t, repo, "branch"), "factory/1-x") {
-		t.Error("source repo changed")
+	// The source repo is untouched: its only worktree is itself, and it has
+	// no new branch.
+	wts := strings.Count(git(t, repo, "worktree", "list", "--porcelain"), "worktree ")
+	if wts != 1 || strings.Contains(git(t, repo, "branch"), "factory/1-x") {
+		t.Errorf("source repo changed: %d worktrees", wts)
 	}
 	if err := Create(repo, p, "factory/1-y", "main"); err == nil {
 		t.Error("second create at same path succeeded")

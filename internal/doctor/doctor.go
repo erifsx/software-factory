@@ -76,6 +76,31 @@ var agentHints = map[string]string{
 
 var sshVersionRE = regexp.MustCompile(`OpenSSH_(\d+)\.(\d+)`)
 
+var gitVersionRE = regexp.MustCompile(`git version (\d+)\.(\d+)(?:\.(\d+))?`)
+
+// minGit is the oldest git factory task supports (2.45.1 fixes the clone
+// and hook CVEs of 2024-05).
+var minGit = [3]int{2, 45, 1}
+
+func gitVersionCheck(env Env) Result {
+	const name = "git version"
+	const fix = "brew install git (or brew upgrade git), then put it first on PATH"
+	out, _ := env.Run("git", "--version")
+	m := gitVersionRE.FindStringSubmatch(out)
+	if m == nil {
+		return Result{name, Fail, "could not read the version from `git --version`", fix}
+	}
+	var v [3]int
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	s := fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+	if slices.Compare(v[:], minGit[:]) < 0 {
+		return Result{name, Fail, "git " + s + " is older than 2.45.1", fix}
+	}
+	return Result{name, OK, "git " + s, ""}
+}
+
 // Failed reports whether any result is a Fail.
 func Failed(rs []Result) bool {
 	return slices.ContainsFunc(rs, func(r Result) bool { return r.Status == Fail })
@@ -108,7 +133,9 @@ func Run(env Env, cfg *config.Config) []Result {
 		return true
 	}
 
-	tool("git", Fail, "brew install git")
+	if tool("git", Fail, "brew install git") {
+		rs = append(rs, gitVersionCheck(env))
+	}
 	tool("gh", Fail, "brew install gh")
 	if tool("op", Fail, "brew install 1password-cli") {
 		if _, err := env.Run("op", "whoami"); err != nil {

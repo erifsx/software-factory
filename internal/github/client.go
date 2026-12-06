@@ -104,10 +104,11 @@ type Client interface {
 	TeamMembers(team string) ([]string, error) // team is "org/slug"
 	// Issue returns issue n. A pull request is an error.
 	Issue(repo string, n int) (Issue, error)
-	// Permission returns user's permission on repo, as GitHub's
-	// collaborators/{user}/permission reports it: "admin", "maintain",
-	// "write", "triage", "read" or "none". A 404 (not a collaborator, or no
-	// such user) is "none".
+	// Permission returns user's permission on repo, as the legacy
+	// "permission" field of GitHub's collaborators/{user}/permission reports
+	// it: only "admin", "write", "read" or "none" (maintain maps to write,
+	// triage to read; role_name has the fine-grained role). A 404 (not a
+	// collaborator, or no such user) is "none".
 	Permission(repo, user string) (string, error)
 	// CreatePR opens a pull request from head into base and returns its number.
 	CreatePR(repo, head, base, title, body string, draft bool) (int, error)

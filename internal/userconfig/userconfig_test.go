@@ -149,3 +149,15 @@ func TestValidOPFieldRef(t *testing.T) {
 		}
 	}
 }
+
+func TestUserConfigReservedEnv(t *testing.T) {
+	for _, k := range ReservedEnv {
+		write(t, "agents:\n  claude:\n    env:\n      "+k+": op://V/I/f\n")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), k) || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("%s: %v", k, err)
+		}
+	}
+	if len(ReservedEnv) != 3 || !IsReservedEnv("HOME") || !IsReservedEnv("PATH") || !IsReservedEnv("FACTORY_RUN") || IsReservedEnv("TOKEN") {
+		t.Fatalf("ReservedEnv %v", ReservedEnv)
+	}
+}

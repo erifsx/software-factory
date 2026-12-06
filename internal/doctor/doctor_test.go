@@ -55,6 +55,9 @@ func healthy(t *testing.T) (Env, *config.Config) {
 			if name == "ssh" {
 				return "OpenSSH_10.3p1, LibreSSL 3.3.6", nil
 			}
+			if name == "git" {
+				return "git version 2.50.1 (Apple Git-155)\n", nil
+			}
 			return "ok", nil
 		},
 		Stat:   func(string) (os.FileInfo, error) { return os.Stat(root) },
@@ -455,5 +458,29 @@ func TestAgentCredentialsWarn(t *testing.T) {
 	}
 	if r := find(t, Run(env, cfg), "agent credentials claude"); r.Status != OK {
 		t.Fatalf("%+v", r)
+	}
+}
+
+func TestGitVersion(t *testing.T) {
+	for out, want := range map[string]Status{
+		"git version 2.45.1\n":               OK,
+		"git version 2.50.1 (Apple Git-155)": OK,
+		"git version 3.0.0":                  OK,
+		"git version 2.45.0":                 Fail,
+		"git version 2.39.5 (Apple Git-154)": Fail,
+		"garbage":                            Fail,
+	} {
+		env, cfg := healthy(t)
+		run := env.Run
+		env.Run = func(name string, args ...string) (string, error) {
+			if name == "git" {
+				return out, nil
+			}
+			return run(name, args...)
+		}
+		r := find(t, Run(env, cfg), "git version")
+		if r.Status != want || (want == Fail && !strings.Contains(r.Fix, "git")) {
+			t.Errorf("%q: %+v", out, r)
+		}
 	}
 }

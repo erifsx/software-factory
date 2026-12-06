@@ -52,6 +52,8 @@ func (d DockerRunner) Args(s Spec, envFile string) []string {
 		a = append(a, "--name", s.Name)
 	}
 	a = append(a,
+		"--pull=never", // the image is built locally by EnsureImage, never pulled
+		"--pids-limit", "4096",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--user", strconv.Itoa(d.UID)+":"+strconv.Itoa(d.GID),

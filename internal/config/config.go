@@ -103,7 +103,12 @@ type SpecDelta struct {
 }
 
 type Runner struct {
-	Sandbox string `yaml:"sandbox"` // "container" or "host"
+	// Sandbox is "container" or "host". factory task ignores it: the
+	// sandbox is chosen only by the explicit --sandbox flag (default
+	// container), because the host sandbox has no filesystem isolation and
+	// a repo file (which an issue's author or a past agent run can change)
+	// must never opt a person's machine out of the container.
+	Sandbox string `yaml:"sandbox"`
 }
 
 // Default returns the built-in configuration.

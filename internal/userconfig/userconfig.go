@@ -46,6 +46,14 @@ type AgentConfig struct {
 	Model string            `yaml:"model"`
 }
 
+// ReservedEnv lists environment names the factory sets itself (HOME and
+// PATH in the sandbox, FACTORY_RUN for headless runs). Neither agent
+// credentials nor the repo's .factory/env.tpl may set them.
+var ReservedEnv = []string{"FACTORY_RUN", "HOME", "PATH"}
+
+// IsReservedEnv reports whether k is in ReservedEnv.
+func IsReservedEnv(k string) bool { return slices.Contains(ReservedEnv, k) }
+
 // ValidOPFieldRef reports whether s is op://<vault>/<item>/<field> or
 // op://<vault>/<item>/<section>/<field> with no
 // query, control characters or empty or space-padded segments.
@@ -150,6 +158,9 @@ func (c *Config) Validate() error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
+			if IsReservedEnv(k) {
+				return fmt.Errorf("agents.%s.env.%s: %s is reserved (set by the factory)", n, k, k)
+			}
 			if !ValidOPFieldRef(c.Agents[n].Env[k]) {
 				// The value is deliberately not echoed: it may be a pasted secret.
 				return fmt.Errorf("agents.%s.env.%s: must be an op://<vault>/<item>/<field> reference; plain values are not allowed", n, k)
