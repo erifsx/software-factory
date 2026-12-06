@@ -1,0 +1,13 @@
+{
+  "response": "done",
+  "stats": {
+    "models": {
+      "example-model": {
+        "api": {"totalRequests": 3, "totalErrors": 0, "totalLatencyMs": 4200},
+        "tokens": {"prompt": 1200, "candidates": 40, "total": 1240, "cached": 0, "thoughts": 0, "tool": 0}
+      }
+    },
+    "tools": {"totalCalls": 2, "totalSuccess": 2, "totalFail": 0, "totalDurationMs": 900},
+    "files": {"totalLinesAdded": 10, "totalLinesRemoved": 2}
+  }
+}

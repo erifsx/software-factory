@@ -46,6 +46,13 @@ type Comment struct {
 	Author, Body string
 }
 
+// Issue is the subset of an issue the factory needs. Author is the login of
+// the user who opened it. State is "open" or "closed".
+type Issue struct {
+	Number                     int
+	Title, Body, Author, State string
+}
+
 // ActionsBot is the login GitHub shows as the author of comments posted with
 // the GitHub Actions token (GITHUB_TOKEN).
 const ActionsBot = "github-actions[bot]"
@@ -95,6 +102,16 @@ type Client interface {
 	RemoveLabel(repo string, n int, label string) error
 	OpenIssue(repo, title, body string, labels ...string) error
 	TeamMembers(team string) ([]string, error) // team is "org/slug"
+	// Issue returns issue n. A pull request is an error.
+	Issue(repo string, n int) (Issue, error)
+	// Permission returns user's permission on repo, as the legacy
+	// "permission" field of GitHub's collaborators/{user}/permission reports
+	// it: only "admin", "write", "read" or "none" (maintain maps to write,
+	// triage to read; role_name has the fine-grained role). A 404 (not a
+	// collaborator, or no such user) is "none".
+	Permission(repo, user string) (string, error)
+	// CreatePR opens a pull request from head into base and returns its number.
+	CreatePR(repo, head, base, title, body string, draft bool) (int, error)
 }
 
 const (
@@ -744,4 +761,80 @@ func (c *restClient) DefaultBranch(repo string) (string, error) {
 		return "", fmt.Errorf("repository %s: response lacks default_branch", repo)
 	}
 	return r.DefaultBranch, nil
+}
+
+func (c *restClient) Issue(repo string, n int) (Issue, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return Issue{}, err
+	}
+	if n <= 0 {
+		return Issue{}, fmt.Errorf("invalid issue number %d", n)
+	}
+	var is struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+		State  string `json:"state"`
+		User   struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		PullRequest json.RawMessage `json:"pull_request"`
+	}
+	if err := c.api.Get(fmt.Sprintf("%s/issues/%d", rp, n), &is); err != nil {
+		return Issue{}, err
+	}
+	if len(is.PullRequest) > 0 && string(is.PullRequest) != "null" {
+		return Issue{}, fmt.Errorf("#%d is a pull request, not an issue", n)
+	}
+	if is.Number != n || is.User.Login == "" || is.State == "" {
+		return Issue{}, fmt.Errorf("issue %d: response lacks number, author or state", n)
+	}
+	return Issue{Number: is.Number, Title: is.Title, Body: is.Body, Author: is.User.Login, State: is.State}, nil
+}
+
+// loginRE matches a GitHub login (bots carry a "[bot]" suffix).
+var loginRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?$`)
+
+func (c *restClient) Permission(repo, user string) (string, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return "", err
+	}
+	if !loginRE.MatchString(user) {
+		return "", fmt.Errorf("invalid GitHub login %q", user)
+	}
+	var p struct {
+		Permission string `json:"permission"`
+	}
+	err = c.api.Get(rp+"/collaborators/"+url.PathEscape(user)+"/permission", &p)
+	if isStatus(err, http.StatusNotFound) {
+		return "none", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if p.Permission == "" {
+		return "", fmt.Errorf("permission of %s: response lacks a permission", user)
+	}
+	return p.Permission, nil
+}
+
+func (c *restClient) CreatePR(repo, head, base, title, body string, draft bool) (int, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return 0, err
+	}
+	var pr struct {
+		Number int `json:"number"`
+	}
+	if err := c.api.Post(rp+"/pulls", jsonBody(map[string]any{
+		"head": head, "base": base, "title": title, "body": body, "draft": draft,
+	}), &pr); err != nil {
+		return 0, err
+	}
+	if pr.Number <= 0 {
+		return 0, errors.New("create PR: response lacks a number")
+	}
+	return pr.Number, nil
 }

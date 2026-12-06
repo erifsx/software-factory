@@ -11,6 +11,7 @@ import (
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/sandbox"
 	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
@@ -54,6 +55,9 @@ func healthy(t *testing.T) (Env, *config.Config) {
 			if name == "ssh" {
 				return "OpenSSH_10.3p1, LibreSSL 3.3.6", nil
 			}
+			if name == "git" {
+				return "git version 2.50.1 (Apple Git-155)\n", nil
+			}
 			return "ok", nil
 		},
 		Stat:   func(string) (os.FileInfo, error) { return os.Stat(root) },
@@ -62,7 +66,15 @@ func healthy(t *testing.T) (Env, *config.Config) {
 		GH:     gh,
 		Host:   ghhost.ForHost("github.com"),
 		Root:   root,
-		User:   &userconfig.Config{Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"}},
+		User: &userconfig.Config{
+			Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"},
+			Agents: map[string]userconfig.AgentConfig{
+				"claude":   {Env: map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "op://V/i/f"}},
+				"codex":    {Env: map[string]string{"OPENAI_API_KEY": "op://V/i/f"}},
+				"opencode": {Env: map[string]string{"ANTHROPIC_API_KEY": "op://V/i/f"}},
+				"bob":      {Env: map[string]string{"BOBSHELL_API_KEY": "op://V/i/f"}},
+			},
+		},
 		Getenv: func(string) string { return "" },
 	}, config.Default()
 }
@@ -82,7 +94,8 @@ func TestHealthy(t *testing.T) {
 	env, cfg := healthy(t)
 	rs := Run(env, cfg)
 	for _, r := range rs {
-		if r.Status != OK {
+		// bob is enabled by default but cannot run in the image yet.
+		if r.Status != OK && r.Name != "adapter bob" {
 			t.Errorf("%s: %v %s", r.Name, r.Status, r.Detail)
 		}
 	}
@@ -379,5 +392,95 @@ func TestSigningConfigCheck(t *testing.T) {
 				t.Errorf("no fix: %+v", r)
 			}
 		})
+	}
+}
+
+func TestDockerImageCheck(t *testing.T) {
+	env, cfg := healthy(t)
+	if r := find(t, Run(env, cfg), "docker image"); r.Status != OK {
+		t.Fatalf("%+v", r)
+	}
+	env.Run = func(name string, args ...string) (string, error) {
+		if name == "docker" && len(args) > 0 && args[0] == "image" {
+			return "", errors.New("exit 1")
+		}
+		return "OpenSSH_10.3p1", nil
+	}
+	r := find(t, Run(env, cfg), "docker image")
+	if r.Status != Warn || r.Fix != "factory doctor --build-images" ||
+		!strings.Contains(r.Detail, sandbox.ImageTag) || !strings.Contains(r.Detail, "factory "+sandbox.FactoryVersion) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAdapterLines(t *testing.T) {
+	env, cfg := healthy(t)
+	env.Run = func(name string, args ...string) (string, error) {
+		if name == "bob" {
+			return "Commands:\n  bob run <prompt>   run headless\n", nil
+		}
+		return "ok", nil
+	}
+	rs := Run(env, cfg)
+	if r := find(t, rs, "adapter claude"); r.Status != OK || !strings.Contains(r.Detail, "--output-format") {
+		t.Fatalf("%+v", r)
+	}
+	if r := find(t, rs, "adapter bob"); r.Status != Warn || r.Detail != "detected v2 on host; not available for factory task (not in image)" {
+		t.Fatalf("%+v", r)
+	}
+	env.Run = func(name string, args ...string) (string, error) { return "no subcommands", nil }
+	if r := find(t, Run(env, cfg), "adapter bob"); r.Detail != "detected v1 on host; not available for factory task (not in image)" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAdapterMissingCLISkipped(t *testing.T) {
+	env, cfg := healthy(t)
+	env.LookPath = func(n string) (string, error) {
+		if n == "codex" {
+			return "", errors.New("nf")
+		}
+		return "/bin/" + n, nil
+	}
+	for _, r := range Run(env, cfg) {
+		if r.Name == "adapter codex" {
+			t.Fatalf("unexpected %+v", r)
+		}
+	}
+}
+
+func TestAgentCredentialsWarn(t *testing.T) {
+	env, cfg := healthy(t)
+	delete(env.User.Agents, "codex")
+	r := find(t, Run(env, cfg), "agent credentials codex")
+	if r.Status != Warn || !strings.Contains(r.Fix, "agents.codex.env") {
+		t.Fatalf("%+v", r)
+	}
+	if r := find(t, Run(env, cfg), "agent credentials claude"); r.Status != OK {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestGitVersion(t *testing.T) {
+	for out, want := range map[string]Status{
+		"git version 2.45.1\n":               OK,
+		"git version 2.50.1 (Apple Git-155)": OK,
+		"git version 3.0.0":                  OK,
+		"git version 2.45.0":                 Fail,
+		"git version 2.39.5 (Apple Git-154)": Fail,
+		"garbage":                            Fail,
+	} {
+		env, cfg := healthy(t)
+		run := env.Run
+		env.Run = func(name string, args ...string) (string, error) {
+			if name == "git" {
+				return out, nil
+			}
+			return run(name, args...)
+		}
+		r := find(t, Run(env, cfg), "git version")
+		if r.Status != want || (want == Fail && !strings.Contains(r.Fix, "git")) {
+			t.Errorf("%q: %+v", out, r)
+		}
 	}
 }

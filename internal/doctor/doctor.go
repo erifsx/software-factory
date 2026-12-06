@@ -14,11 +14,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/erifsx/software-factory/internal/agent"
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/frame"
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
 	"github.com/erifsx/software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/sandbox"
 	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
@@ -74,6 +76,31 @@ var agentHints = map[string]string{
 
 var sshVersionRE = regexp.MustCompile(`OpenSSH_(\d+)\.(\d+)`)
 
+var gitVersionRE = regexp.MustCompile(`git version (\d+)\.(\d+)(?:\.(\d+))?`)
+
+// minGit is the oldest git factory task supports (2.45.1 fixes the clone
+// and hook CVEs of 2024-05).
+var minGit = [3]int{2, 45, 1}
+
+func gitVersionCheck(env Env) Result {
+	const name = "git version"
+	const fix = "brew install git (or brew upgrade git), then put it first on PATH"
+	out, _ := env.Run("git", "--version")
+	m := gitVersionRE.FindStringSubmatch(out)
+	if m == nil {
+		return Result{name, Fail, "could not read the version from `git --version`", fix}
+	}
+	var v [3]int
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
+	s := fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2])
+	if slices.Compare(v[:], minGit[:]) < 0 {
+		return Result{name, Fail, "git " + s + " is older than 2.45.1", fix}
+	}
+	return Result{name, OK, "git " + s, ""}
+}
+
 // Failed reports whether any result is a Fail.
 func Failed(rs []Result) bool {
 	return slices.ContainsFunc(rs, func(r Result) bool { return r.Status == Fail })
@@ -106,7 +133,9 @@ func Run(env Env, cfg *config.Config) []Result {
 		return true
 	}
 
-	tool("git", Fail, "brew install git")
+	if tool("git", Fail, "brew install git") {
+		rs = append(rs, gitVersionCheck(env))
+	}
 	tool("gh", Fail, "brew install gh")
 	if tool("op", Fail, "brew install 1password-cli") {
 		if _, err := env.Run("op", "whoami"); err != nil {
@@ -122,6 +151,11 @@ func Run(env Env, cfg *config.Config) []Result {
 		add("docker", Fail, "daemon not reachable", "start Rancher Desktop")
 	} else {
 		add("docker", OK, "daemon reachable", "")
+		if _, err := env.Run("docker", "image", "inspect", sandbox.ImageTag); err != nil {
+			add("docker image", Warn, sandbox.ImageTag+" (factory "+sandbox.FactoryVersion+") not built", "factory doctor --build-images")
+		} else {
+			add("docker image", OK, sandbox.ImageTag+" (factory "+sandbox.FactoryVersion+") present", "")
+		}
 	}
 
 	rs = append(rs, sshCheck(env))
@@ -131,7 +165,10 @@ func Run(env Env, cfg *config.Config) []Result {
 		agents = cfg.Agents.Enabled
 	}
 	for _, a := range agents {
-		tool(a, Warn, agentHints[a])
+		if tool(a, Warn, agentHints[a]) {
+			rs = append(rs, adapterCheck(env, a))
+		}
+		rs = append(rs, credentialsCheck(env, a))
 	}
 
 	signers, haveSigners := countSigners(env)
@@ -161,6 +198,48 @@ func Run(env Env, cfg *config.Config) []Result {
 	rs = append(rs, hostCheck(env))
 	rs = append(rs, enforcement(env))
 	return rs
+}
+
+// adapterCheck reports the flag set the agent adapter uses. For bob it asks
+// `bob --help` which form the installed CLI has; bob is not in the agent
+// image, so factory task cannot use it yet.
+func adapterCheck(env Env, name string) Result {
+	rname := "adapter " + name
+	if name == "bob" {
+		help, _ := env.Run("bob", "--help")
+		form := "v2"
+		if agent.DetectBob(help).V1 {
+			form = "v1"
+		}
+		return Result{rname, Warn, "detected " + form + " on host; not available for factory task (not in image)", ""}
+	}
+	ag, err := agent.Get(name)
+	if err != nil {
+		return Result{rname, Warn, err.Error(), ""}
+	}
+	const marker = "\x00prompt\x00"
+	argv := ag.Command(agent.Request{Prompt: marker, Sandbox: agent.SandboxContainer, MaxTurns: 1, MaxCostUSD: 1, Model: "m"})
+	var parts []string
+	for _, a := range argv {
+		if a != marker {
+			parts = append(parts, a)
+		}
+	}
+	return Result{rname, OK, strings.Join(parts, " ") + " <prompt>", ""}
+}
+
+// credentialsCheck warns when the user config has no env for an agent, since
+// the agent then cannot authenticate inside the sandbox.
+func credentialsCheck(env Env, name string) Result {
+	rname := "agent credentials " + name
+	if env.UserErr != nil {
+		return Result{rname, Warn, "user config unreadable: " + env.UserErr.Error(), "fix ~/.config/factory/factory.yaml"}
+	}
+	if env.User != nil && len(env.User.Agents[name].Env) > 0 {
+		return Result{rname, OK, "agents." + name + ".env set (op:// references)", ""}
+	}
+	return Result{rname, Warn, "no agents." + name + ".env in the user config",
+		"set agents." + name + ".env in ~/.config/factory/factory.yaml to op://<vault>/<item>/<field> references"}
 }
 
 // signingCheck reports the user config's default signer and where a bare

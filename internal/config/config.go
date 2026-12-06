@@ -103,7 +103,12 @@ type SpecDelta struct {
 }
 
 type Runner struct {
-	Sandbox string `yaml:"sandbox"` // "container" or "host"
+	// Sandbox is "container" or "host". factory task ignores it: the
+	// sandbox is chosen only by the explicit --sandbox flag (default
+	// container), because the host sandbox has no filesystem isolation and
+	// a repo file (which an issue's author or a past agent run can change)
+	// must never opt a person's machine out of the container.
+	Sandbox string `yaml:"sandbox"`
 }
 
 // Default returns the built-in configuration.
@@ -131,6 +136,11 @@ func Load(repoRoot string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Parse(data)
+}
+
+// Parse reads config.yaml content over the defaults, as Load does.
+func Parse(data []byte) (*Config, error) {
 	c := Default()
 	// Unset panel and implementer follow the effective Enabled list.
 	c.Review.Panel = nil

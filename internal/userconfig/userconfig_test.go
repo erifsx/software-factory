@@ -3,6 +3,7 @@ package userconfig
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -43,11 +44,11 @@ func TestLoad(t *testing.T) {
 
 	// A missing file is an empty config.
 	t.Setenv("FACTORY_CONFIG", filepath.Join(t.TempDir(), "none.yaml"))
-	if c, err := Load(); err != nil || *c != (Config{}) {
+	if c, err := Load(); err != nil || !reflect.DeepEqual(*c, Config{}) {
 		t.Fatalf("%+v %v", c, err)
 	}
 	write(t, "")
-	if c, err := Load(); err != nil || *c != (Config{}) {
+	if c, err := Load(); err != nil || !reflect.DeepEqual(*c, Config{}) {
 		t.Fatalf("%+v %v", c, err)
 	}
 
@@ -118,5 +119,45 @@ func TestDefaultSigner(t *testing.T) {
 	cfg := &Config{Signing: Signing{Signer: "op"}}
 	if got := DefaultSigners(cfg, []string{"1password", "mac"}); strings.Join(got, ",") != "op" {
 		t.Fatal(got)
+	}
+}
+
+func TestUserConfigAgents(t *testing.T) {
+	write(t, "agents:\n  claude:\n    env:\n      CLAUDE_CODE_OAUTH_TOKEN: op://V/I/token\n  opencode:\n    model: p/m\n")
+	c, err := Load()
+	if err != nil || c.Agents["claude"].Env["CLAUDE_CODE_OAUTH_TOKEN"] != "op://V/I/token" || c.Agents["opencode"].Model != "p/m" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	write(t, "agents:\n  claude:\n    env:\n      CLAUDE_CODE_OAUTH_TOKEN: sk-abc\n")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "op://") || strings.Contains(err.Error(), "sk-abc") {
+		t.Fatalf("plain value: %v", err)
+	}
+	write(t, "agents:\n  gemini:\n    model: x\n")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "gemini") {
+		t.Fatalf("unknown agent: %v", err)
+	}
+	write(t, "agents:\n  claude:\n    env:\n      K: op://V/I\n")
+	if _, err := Load(); err == nil {
+		t.Fatal("two-segment ref must fail")
+	}
+}
+
+func TestValidOPFieldRef(t *testing.T) {
+	for s, want := range map[string]bool{"op://v/i/f": true, "op://v/i/s/f": true, "op://v/i/s/f/x": false, "op://v/i": false, "op://v/i/f?x=1": false, "sk-abc": false, "op://v//f": false} {
+		if ValidOPFieldRef(s) != want {
+			t.Errorf("%q want %v", s, want)
+		}
+	}
+}
+
+func TestUserConfigReservedEnv(t *testing.T) {
+	for _, k := range ReservedEnv {
+		write(t, "agents:\n  claude:\n    env:\n      "+k+": op://V/I/f\n")
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), k) || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("%s: %v", k, err)
+		}
+	}
+	if len(ReservedEnv) != 3 || !IsReservedEnv("HOME") || !IsReservedEnv("PATH") || !IsReservedEnv("FACTORY_RUN") || IsReservedEnv("TOKEN") {
+		t.Fatalf("ReservedEnv %v", ReservedEnv)
 	}
 }
