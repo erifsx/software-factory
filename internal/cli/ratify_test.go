@@ -79,6 +79,7 @@ func newFakePR(t *testing.T, allowed string) *github.Fake {
 	}
 	f.SetFile(tRepo, tBase, ".factory/rules.json", `{"v":1}`)
 	f.SetFile(tRepo, tHead, ".factory/rules.json", `{"v":2}`)
+	f.Login = "alice" // the token's user: ratify posts as alice by default
 	return f
 }
 
@@ -657,11 +658,12 @@ func TestUnparseableOriginNeedsHost(t *testing.T) {
 func TestVerifyIgnoresRatificationPostedByAnotherUser(t *testing.T) {
 	k := genKeys(t)
 	f := newFakePR(t, signerLine(t, "alice", k.alice))
-	f.Login = "mallory"
 	useFake(t, f)
-	if code, out, errOut := runFactory(t, signArgs(listCode(t), k.alice, "alice")...); code != 0 {
-		t.Fatalf("sign exit %d: %s%s", code, out, errOut)
-	}
+	postSigned(t, f, k.alice, "alice")
+	// mallory reposts alice's valid ratification under her own account.
+	cs := f.PRComments[github.Key(tRepo, tPR)]
+	f.PRComments[github.Key(tRepo, tPR)] = nil
+	f.AddComment(tRepo, tPR, "mallory", cs[len(cs)-1].Body)
 	if code, out := runVerify(t); code != 0 || lastCheck(t, f).Conclusion != "failure" {
 		t.Fatalf("verify exit %d check %+v: %s", code, lastCheck(t, f), out)
 	}
@@ -691,5 +693,34 @@ func TestVerifyForeignJunkCommentsCannotBlock(t *testing.T) {
 	}
 	if s := lastCheck(t, f); s.Conclusion != "success" {
 		t.Fatalf("check run %+v", s)
+	}
+}
+
+// --as defaults to the token's user.
+func TestRatifySignDefaultsAsToLogin(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	useFake(t, f)
+	c := listCode(t)
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "file:"+k.alice)
+	if code != 0 || len(f.Posted) != 1 || !strings.Contains(f.Posted[0], "principal: alice") ||
+		!strings.Contains(out, "posted ratification by alice") {
+		t.Fatalf("exit %d posted %v: %s%s", code, f.Posted, out, errOut)
+	}
+	if code, out := runVerify(t); code != 0 || lastCheck(t, f).Conclusion != "success" {
+		t.Fatalf("verify exit %d: %s", code, out)
+	}
+}
+
+// Without --as, a /user failure is an error and nothing is posted.
+func TestRatifySignLoginUnknownNeedsAs(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	useFake(t, f)
+	c := listCode(t)
+	f.Err["UserLogin"] = errors.New("401 Bad credentials")
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "file:"+k.alice)
+	if code != 3 || !strings.Contains(errOut, "cannot determine your GitHub login; pass --as") || len(f.Posted) != 0 {
+		t.Fatalf("exit %d posted %v: %s%s", code, f.Posted, out, errOut)
 	}
 }

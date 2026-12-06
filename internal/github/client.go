@@ -79,9 +79,12 @@ type Client interface {
 	Comment(repo string, n int, body string) error
 	// UpdateComment replaces the body of the issue comment commentID.
 	UpdateComment(repo string, commentID int64, body string) error
+	// UserLogin returns the login of the token's user (GET /user), with no
+	// fallback: for commands a person runs.
+	UserLogin() (string, error)
 	// AuthenticatedLogin returns the login comments posted by this client are
-	// attributed to: the token's user (GET /user), or ActionsBot when that is
-	// forbidden inside GitHub Actions (the Actions token cannot read /user).
+	// attributed to: UserLogin, or ActionsBot when /user is forbidden inside
+	// GitHub Actions (the Actions token cannot read it).
 	AuthenticatedLogin() (string, error)
 	// CreateCheckRun creates a completed check run on sha. conclusion is
 	// success or failure. Only GitHub Apps (such as Actions' GITHUB_TOKEN) can
@@ -523,21 +526,25 @@ func (c *restClient) UpdateComment(repo string, commentID int64, body string) er
 	return nil
 }
 
-func (c *restClient) AuthenticatedLogin() (string, error) {
+func (c *restClient) UserLogin() (string, error) {
 	var u struct {
 		Login string `json:"login"`
 	}
-	err := c.api.Get("user", &u)
-	if isStatus(err, http.StatusForbidden) && c.env("GITHUB_ACTIONS") == "true" {
-		return ActionsBot, nil
-	}
-	if err != nil {
+	if err := c.api.Get("user", &u); err != nil {
 		return "", err
 	}
 	if u.Login == "" {
 		return "", errors.New("GET /user: response lacks a login")
 	}
 	return u.Login, nil
+}
+
+func (c *restClient) AuthenticatedLogin() (string, error) {
+	login, err := c.UserLogin()
+	if isStatus(err, http.StatusForbidden) && c.env("GITHUB_ACTIONS") == "true" {
+		return ActionsBot, nil
+	}
+	return login, err
 }
 
 func (c *restClient) CreateCheckRun(repo, sha, name, conclusion, title, summary string) error {

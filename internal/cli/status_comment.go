@@ -63,7 +63,7 @@ func unsignedStatusBody(n int, code string, base *frame.Frame, paths []string) s
 	tail := fmt.Sprintf("\n**To ratify**, an owner of these paths runs:\n\n"+
 		"```sh\n"+
 		"factory frame ratify %d\n"+
-		"factory frame ratify %d --sign %s --as <your-github-login>\n"+
+		"factory frame ratify %d --sign %s\n"+
 		"```\n\n"+
 		"The current code is `%s`; a new push changes it, so list the changes again before signing. "+
 		"Signing uses the owner's configured signer (`signing.signer` in `~/.config/factory/factory.yaml`, "+

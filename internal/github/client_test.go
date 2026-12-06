@@ -574,6 +574,10 @@ func TestAuthenticatedLoginActionsTokenFallsBackToBot(t *testing.T) {
 	if got, err := c.AuthenticatedLogin(); err != nil || got != ActionsBot {
 		t.Fatalf("got %q, %v", got, err)
 	}
+	// UserLogin never falls back, even inside Actions.
+	if got, err := c.UserLogin(); err == nil {
+		t.Fatalf("UserLogin: want an error, got %q", got)
+	}
 	// Outside Actions a 403 is an error, not a guess.
 	c.env = func(string) string { return "" }
 	if got, err := c.AuthenticatedLogin(); err == nil {

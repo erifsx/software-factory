@@ -54,7 +54,7 @@ func TestVerifyUnsignedCreatesStatusComment(t *testing.T) {
 		"🔒 Frame change needs an owner signature",
 		"| <code>.factory/rules.json</code> | @alice @mallory |",
 		"factory frame ratify 7\n",
-		"factory frame ratify 7 --sign " + code,
+		"factory frame ratify 7 --sign " + code + "\n",
 		"`" + code + "`",
 		"signing.signer",
 		"--signer op:op://<vault>/<item>",
@@ -256,7 +256,8 @@ func TestVerifyStatusCommentErrorsOnlyWarn(t *testing.T) {
 func TestVerifyUnknownIdentityDoesNotDuplicate(t *testing.T) {
 	f := newFakePR(t, "")
 	f.AddComment(tRepo, tPR, github.ActionsBot, statusMarker+"\nstale\n")
-	useFake(t, f) // f.Login unset: AuthenticatedLogin fails
+	f.Login = "" // AuthenticatedLogin fails
+	useFake(t, f)
 	code, _, errOut := runFactory(t, "frame", "verify", "--pr", "7", "--repo", tRepo)
 	if code != 0 || !strings.Contains(errOut, "warning") || len(f.Posted) != 0 || len(f.Updated) != 0 {
 		t.Fatalf("exit %d posted %d updated %d: %s", code, len(f.Posted), len(f.Updated), errOut)

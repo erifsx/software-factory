@@ -29,7 +29,7 @@ type Fake struct {
 	Contents   map[string][]byte
 	Modes      map[string]string // "<mode> <type>"; default "100644 blob"
 	PRComments map[string][]Comment
-	Login      string // author of comments posted through Comment; AuthenticatedLogin's answer
+	Login      string // author of comments posted through Comment; UserLogin's and AuthenticatedLogin's answer
 	Labels     map[string][]string
 	Teams      map[string][]string
 	Commits    map[string][]string // compare key -> commit SHAs
@@ -200,6 +200,16 @@ func (f *Fake) UpdateComment(repo string, commentID int64, body string) error {
 		}
 	}
 	return fmt.Errorf("comment %d not found in %s", commentID, repo)
+}
+
+func (f *Fake) UserLogin() (string, error) {
+	if err := f.call("UserLogin"); err != nil {
+		return "", err
+	}
+	if f.Login == "" {
+		return "", errors.New("fake: no Login set")
+	}
+	return f.Login, nil
 }
 
 func (f *Fake) AuthenticatedLogin() (string, error) {
