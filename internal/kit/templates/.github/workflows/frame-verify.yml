@@ -12,10 +12,12 @@ permissions:
   pull-requests: write
   issues: write
   checks: write
-# frame.yml and frame-verify.yml share this group, so two verify runs for
-# the same PR never race to set factory/frame.
+# Ratify comments share frame.yml's per-PR group, so two verify runs for the
+# same PR never race to set factory/frame. Every other comment gets a group of
+# its own: a newer pending run in a group cancels the older pending one, so a
+# stranger's comment must never join (and cancel) a queued ratify run.
 concurrency:
-  group: factory-frame-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: ${{ contains(github.event.comment.body, 'factory:ratify') && format('factory-frame-{0}', github.event.issue.number) || format('factory-frame-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   verify:

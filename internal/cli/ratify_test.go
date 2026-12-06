@@ -414,6 +414,9 @@ func TestUnsignedCheckRunTextQuotesPaths(t *testing.T) {
 	if s := unsignedSummary(7, paths); !strings.Contains(s, "- `\"a\\nforged\"`\n") || strings.Contains(s, "a\nforged") {
 		t.Errorf("summary %q", s)
 	}
+	if s := unsignedSummary(7, paths); !strings.HasSuffix(s, "\nRatifications count only when posted by the signer's own GitHub account.\n") {
+		t.Errorf("summary lacks the author rule: %q", s)
+	}
 }
 
 func TestParseRemote(t *testing.T) {

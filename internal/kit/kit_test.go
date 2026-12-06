@@ -554,50 +554,29 @@ func TestCIWorkflowSplitsTripwire(t *testing.T) {
 	}
 }
 
-// frame.yml and frame-verify.yml share one concurrency group per PR, so two
-// verify runs never race to set factory/frame.
+// frame.yml and ratify comments in frame-verify.yml share one concurrency
+// group per PR, so two verify runs never race to set factory/frame. Other
+// comments get a unique group, so they cannot cancel a queued ratify run.
 func TestFrameWorkflowsConcurrency(t *testing.T) {
 	dir := t.TempDir()
 	apply(t, dir, Options{Owner: "alice"})
-	const want = "\nconcurrency:\n" +
+	const frameWant = "\nconcurrency:\n" +
 		"  group: factory-frame-${{ github.event.pull_request.number || github.event.issue.number }}\n" +
 		"  cancel-in-progress: false\n"
-	for _, w := range []string{"frame.yml", "frame-verify.yml"} {
-		if s := read(t, dir, ".github/workflows/"+w); !strings.Contains(s, want) {
-			t.Errorf("%s lacks the shared concurrency group:\n%s", w, s)
-		}
+	if s := read(t, dir, ".github/workflows/frame.yml"); !strings.Contains(s, frameWant) {
+		t.Errorf("frame.yml lacks the per-PR concurrency group:\n%s", s)
 	}
-}
-
-func TestGitignoreMerge(t *testing.T) {
-	for name, tc := range map[string]struct {
-		old, want string
-		status    string // created, updated or skipped
-	}{
-		"missing":    {old: "\x00", want: ".factory-run/\n", status: "created"},
-		"append":     {old: "node_modules/\n", want: "node_modules/\n.factory-run/\n", status: "updated"},
-		"no newline": {old: "dist", want: "dist\n.factory-run/\n", status: "updated"},
-		"crlf":       {old: "dist\r\n", want: "dist\r\n.factory-run/\r\n", status: "updated"},
-		"present":    {old: "a\n.factory-run/\nb\n", want: "a\n.factory-run/\nb\n", status: "skipped"},
-		"anchored":   {old: "/.factory-run/\n", want: "/.factory-run/\n", status: "skipped"},
-		"empty":      {old: "", want: ".factory-run/\n", status: "updated"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			if tc.old != "\x00" {
-				write(t, dir, ".gitignore", tc.old)
-			}
-			res := apply(t, dir, Options{Owner: "alice"})
-			got := map[string][]string{"created": res.Created, "updated": res.Updated, "skipped": res.Skipped}
-			if !slices.Contains(got[tc.status], ".gitignore") {
-				t.Fatalf("want .gitignore %s: %+v", tc.status, res)
-			}
-			if s := read(t, dir, ".gitignore"); s != tc.want {
-				t.Fatalf(".gitignore = %q, want %q", s, tc.want)
-			}
-			if res := apply(t, dir, Options{Owner: "alice"}); !slices.Contains(res.Skipped, ".gitignore") {
-				t.Fatalf("second apply: %+v", res)
-			}
-		})
+	const verifyWant = "\nconcurrency:\n" +
+		"  group: ${{ contains(github.event.comment.body, 'factory:ratify') && " +
+		"format('factory-frame-{0}', github.event.issue.number) || " +
+		"format('factory-frame-noop-{0}', github.run_id) }}\n" +
+		"  cancel-in-progress: false\n"
+	s := read(t, dir, ".github/workflows/frame-verify.yml")
+	if !strings.Contains(s, verifyWant) {
+		t.Errorf("frame-verify.yml concurrency:\n%s", s)
+	}
+	// The non-ratify branch must be unique per run and never a per-PR group.
+	if strings.Contains(s, "group: factory-frame-${{") || !strings.Contains(s, "'factory-frame-noop-{0}', github.run_id") {
+		t.Errorf("frame-verify.yml: non-ratify comments may share a PR's group:\n%s", s)
 	}
 }

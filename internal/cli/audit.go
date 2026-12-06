@@ -183,12 +183,22 @@ func auditFailed(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, af
 
 // runAudit returns the number of issues opened.
 func runAudit(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, branch, before, after string) (int, error) {
-	// Before the bootstrap push there is no frame to audit against.
-	if _, ok, err := c.Entry(repo, before, allowedSignersPath); err != nil {
+	// The bootstrap push introduces allowed_signers: there is no frame at
+	// --before to audit against. If it is missing on both sides, this is not
+	// the bootstrap push, so audit normally (fallback frame included).
+	_, hadSigners, err := c.Entry(repo, before, allowedSignersPath)
+	if err != nil {
 		return 0, err
-	} else if !ok {
-		fmt.Fprintf(cmd.OutOrStdout(), "frame not bootstrapped at %s; skipping audit\n", before)
-		return 0, nil
+	}
+	if !hadSigners {
+		_, hasSigners, err := c.Entry(repo, after, allowedSignersPath)
+		if err != nil {
+			return 0, err
+		}
+		if hasSigners {
+			fmt.Fprintf(cmd.OutOrStdout(), "frame not bootstrapped at %s; skipping audit\n", before)
+			return 0, nil
+		}
 	}
 	changes, err := c.Compare(repo, before, after)
 	if err != nil {

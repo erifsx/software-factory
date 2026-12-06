@@ -625,7 +625,8 @@ func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title
 // maxSummary runes; paths that do not fit are counted as "… N more".
 func unsignedSummary(n int, paths []string) string {
 	head := "Frame changes without a valid owner signature:\n\n"
-	tail := fmt.Sprintf("\nAn owner ratifies them with `factory frame ratify %d`.\n", n)
+	tail := fmt.Sprintf("\nAn owner ratifies them with `factory frame ratify %d`.\n"+
+		"Ratifications count only when posted by the signer's own GitHub account.\n", n)
 	const reserve = 32 // room for the "… N more" line
 	var b strings.Builder
 	b.WriteString(head)

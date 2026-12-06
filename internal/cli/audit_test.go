@@ -252,9 +252,23 @@ func TestAuditOpenIssueErrorExits3(t *testing.T) {
 func TestAuditBootstrapPushSkips(t *testing.T) {
 	f := auditFake(t, ".github/CODEOWNERS", ".factory/allowed_signers", "Makefile")
 	delete(f.Contents, tRepo+"@"+aBefore+":.factory/allowed_signers")
+	f.SetFile(tRepo, aAfter, ".factory/allowed_signers", "alice ssh-ed25519 AAAA\n")
 	code, out := auditRun(t, f)
 	if code != 0 || len(f.Issues) != 0 || !strings.Contains(out, "frame not bootstrapped at "+aBefore+"; skipping audit") {
 		t.Fatalf("exit %d issues %+v: %s", code, f.Issues, out)
+	}
+}
+
+// allowed_signers missing on both sides is not a bootstrap push: the audit runs.
+func TestAuditSignersMissingBothSidesAudits(t *testing.T) {
+	f := auditFake(t, "Makefile")
+	delete(f.Contents, tRepo+"@"+aBefore+":.factory/allowed_signers")
+	code, out := auditRun(t, f)
+	if code != 0 || strings.Contains(out, "skipping audit") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if is := oneIssue(t, f); !strings.Contains(is.Body, "`Makefile`") {
+		t.Fatalf("body:\n%s", is.Body)
 	}
 }
 
