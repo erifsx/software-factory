@@ -429,7 +429,7 @@ type Agent interface {
 - **Interactive authoring.** An owner using superpowers brainstorming in Claude Code produces a spec the factory can pick up. Labelling the issue `factory:ready` hands it over.
 - **Headless runs.** `AGENTS.md` has a "Running under the factory" section. When `FACTORY_RUN=1`:
   - skip brainstorming, since the spec is already approved on GitHub
-  - never ask questions; write blockers to `.factory/run/blocked.md` and stop
+  - never ask questions; write blockers to `.factory-run/blocked.md` and stop
   - use writing-plans, then executing-plans or subagent-driven-development, with TDD and verification-before-completion
 
   Superpowers defers to AGENTS.md and CLAUDE.md, so this override is honoured.
