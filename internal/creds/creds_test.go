@@ -27,11 +27,13 @@ func TestResolveRegisters(t *testing.T) {
 }
 
 func TestResolveErrorNoValue(t *testing.T) {
-	r := &Resolver{Red: redact.New(), Run: func(context.Context, ...string) ([]byte, error) {
-		return nil, errors.New("[ERROR] item not found")
+	red := redact.New()
+	red.Add("hunter2-secret")
+	r := &Resolver{Red: red, Run: func(context.Context, ...string) ([]byte, error) {
+		return nil, errors.New("[ERROR] item not found hunter2-secret")
 	}}
 	_, err := r.Resolve(context.Background(), "op://V/I/f")
-	if err == nil || !strings.Contains(err.Error(), "op://V/I/f") || !strings.Contains(err.Error(), "item not found") {
+	if err == nil || strings.Contains(err.Error(), "hunter2-secret") || !strings.Contains(err.Error(), "[REDACTED]") || !strings.Contains(err.Error(), "op://V/I/f") || !strings.Contains(err.Error(), "item not found") {
 		t.Fatalf("err %v", err)
 	}
 }
@@ -51,5 +53,18 @@ func TestChildEnv(t *testing.T) {
 	got := strings.Join(childEnv(in), ",")
 	if got != "HOME=/h,PATH=/p,USER=u,TMPDIR=/t,OP_SERVICE_ACCOUNT_TOKEN=x" {
 		t.Fatalf("got %s", got)
+	}
+}
+
+func TestResolveRejectsBadRef(t *testing.T) {
+	called := false
+	r := &Resolver{Red: redact.New(), Run: func(context.Context, ...string) ([]byte, error) { called = true; return nil, nil }}
+	for _, ref := range []string{"--help", "sk-abc", "op://v/i"} {
+		if _, err := r.Resolve(context.Background(), ref); err == nil {
+			t.Errorf("%q accepted", ref)
+		}
+	}
+	if called {
+		t.Fatal("Run called for invalid ref")
 	}
 }

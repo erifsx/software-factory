@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/erifsx/software-factory/internal/redact"
+	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
 // Resolver reads secrets through the op CLI.
@@ -54,6 +55,9 @@ func runOP(ctx context.Context, args ...string) ([]byte, error) {
 // Resolve runs `op read ref`, trims one trailing newline and registers the
 // value with the redactor. Errors name the ref, never a value.
 func (r *Resolver) Resolve(ctx context.Context, ref string) (string, error) {
+	if !userconfig.ValidOPFieldRef(ref) {
+		return "", fmt.Errorf("resolve: invalid 1Password reference (want op://<vault>/<item>/<field>)")
+	}
 	out, err := r.Run(ctx, "read", ref)
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %s", ref, r.Red.String(err.Error()))

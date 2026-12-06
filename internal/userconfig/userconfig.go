@@ -46,7 +46,8 @@ type AgentConfig struct {
 	Model string            `yaml:"model"`
 }
 
-// ValidOPFieldRef reports whether s is op://<vault>/<item>/<field> with no
+// ValidOPFieldRef reports whether s is op://<vault>/<item>/<field> or
+// op://<vault>/<item>/<section>/<field> with no
 // query, control characters or empty or space-padded segments.
 func ValidOPFieldRef(s string) bool {
 	rest, ok := strings.CutPrefix(s, "op://")
@@ -54,7 +55,7 @@ func ValidOPFieldRef(s string) bool {
 		return false
 	}
 	parts := strings.Split(rest, "/")
-	if len(parts) != 3 {
+	if len(parts) != 3 && len(parts) != 4 {
 		return false
 	}
 	for _, p := range parts {

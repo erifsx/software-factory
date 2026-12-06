@@ -143,7 +143,7 @@ func TestUserConfigAgents(t *testing.T) {
 }
 
 func TestValidOPFieldRef(t *testing.T) {
-	for s, want := range map[string]bool{"op://v/i/f": true, "op://v/i": false, "op://v/i/f?x=1": false, "sk-abc": false, "op://v//f": false} {
+	for s, want := range map[string]bool{"op://v/i/f": true, "op://v/i/s/f": true, "op://v/i/s/f/x": false, "op://v/i": false, "op://v/i/f?x=1": false, "sk-abc": false, "op://v//f": false} {
 		if ValidOPFieldRef(s) != want {
 			t.Errorf("%q want %v", s, want)
 		}
