@@ -1,0 +1,36 @@
+# Creates the required "factory/frame" check run. Runs the base branch's copy
+# of this workflow (pull_request_target) and never checks out PR code.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
+name: frame
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+# frame.yml and frame-verify.yml share this group, so two verify runs for
+# the same PR never race to set factory/frame.
+concurrency:
+  group: factory-frame-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    # Never name this job factory/frame: the only check by that name must be
+    # the one `factory frame verify` creates.
+    name: frame-verify-runner
+    runs-on: ubuntu-latest
+    env:
+      # The Actions app token: check runs can only be created by GitHub Apps.
+      GITHUB_TOKEN: ${{ github.token }}
+      # Only needed when CODEOWNERS frame entries name teams (@org/team):
+      # factory uses it solely to resolve team membership, which needs read:org.
+      FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
+    steps:
+      # TODO(1c): replace with pinned release download
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - run: factory frame verify --pr ${{ github.event.pull_request.number }} --repo ${{ github.repository }}

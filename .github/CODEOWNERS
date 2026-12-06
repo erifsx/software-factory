@@ -1,0 +1,18 @@
+# factory:frame-begin
+# Guardrail frame: changes below need a `factory frame ratify` signature
+# from an owner. If a check fails, fix the code, not the rule.
+/.github/CODEOWNERS @erifsx
+/.github/workflows/ @erifsx
+/.factory/ @erifsx
+/.claude/settings.json @erifsx
+/.claude/hooks/ @erifsx
+/AGENTS.md @erifsx
+/Makefile @erifsx
+/GNUmakefile @erifsx
+/makefile @erifsx
+/.claude/ @erifsx
+/.gitattributes @erifsx
+/.githooks/ @erifsx
+/CLAUDE.md @erifsx
+/docs/factory/ @erifsx
+# factory:frame-end

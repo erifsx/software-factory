@@ -1,0 +1,50 @@
+[
+  {
+    "text": "eslint-disable",
+    "why": "suppressing lint rules hides problems instead of resolving them"
+  },
+  {
+    "text": "@ts-expect-error",
+    "why": "suppressing type errors hides problems instead of resolving them"
+  },
+  {
+    "text": "@ts-ignore",
+    "why": "suppressing type errors hides problems instead of resolving them"
+  },
+  {
+    "text": "# type: ignore",
+    "why": "suppressing type errors hides problems instead of resolving them"
+  },
+  {
+    "text": "//nolint",
+    "why": "suppressing linters hides problems instead of resolving them"
+  },
+  {
+    "text": "--no-verify",
+    "why": "skipping git hooks bypasses required checks"
+  },
+  {
+    "text": "t.Skip(",
+    "why": "skipping tests hides failures instead of fixing them"
+  },
+  {
+    "text": "t.Skipf(",
+    "why": "skipping tests hides failures instead of fixing them"
+  },
+  {
+    "text": "t.SkipNow(",
+    "why": "skipping tests hides failures instead of fixing them"
+  },
+  {
+    "text": "pytest.mark.skip",
+    "why": "skipping tests hides failures instead of fixing them"
+  },
+  {
+    "text": "it.skip(",
+    "why": "skipping tests hides failures instead of fixing them"
+  },
+  {
+    "text": "describe.skip(",
+    "why": "skipping tests hides failures instead of fixing them"
+  }
+]

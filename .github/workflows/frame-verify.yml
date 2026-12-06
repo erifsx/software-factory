@@ -1,0 +1,40 @@
+# Re-creates the "factory/frame" check run when a ratify signature is posted as a PR
+# comment. issue_comment runs the default branch's copy of this workflow; it
+# never checks out PR code.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
+name: frame-verify
+on:
+  issue_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+# Ratify comments share frame.yml's per-PR group, so two verify runs for the
+# same PR never race to set factory/frame. Every other comment gets a group of
+# its own: a newer pending run in a group cancels the older pending one, so a
+# stranger's comment must never join (and cancel) a queued ratify run.
+concurrency:
+  group: ${{ contains(github.event.comment.body, 'factory:ratify') && format('factory-frame-{0}', github.event.issue.number) || format('factory-frame-noop-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    # Never name this job factory/frame: the only check by that name must be
+    # the one `factory frame verify` creates.
+    name: frame-verify-runner
+    if: github.event.issue.pull_request && contains(github.event.comment.body, 'factory:ratify')
+    runs-on: ubuntu-latest
+    env:
+      # The Actions app token: check runs can only be created by GitHub Apps.
+      GITHUB_TOKEN: ${{ github.token }}
+      # Only needed when CODEOWNERS frame entries name teams (@org/team):
+      # factory uses it solely to resolve team membership, which needs read:org.
+      FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
+    steps:
+      # TODO(1c): replace with pinned release download
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - run: factory frame verify --pr ${{ github.event.issue.number }} --repo ${{ github.repository }}
