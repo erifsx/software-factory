@@ -133,6 +133,14 @@ func TestWeirdPaths(t *testing.T) {
 	if err != nil || len(cs) != 1 || cs[0].Path != name {
 		t.Fatalf("worktree: %+v %v", cs, err)
 	}
+	if !reflect.DeepEqual(cs[0].Added, []Line{{2, "more"}}) {
+		t.Fatalf("worktree added = %+v", cs[0].Added)
+	}
+	run(t, dir, "add", "-A")
+	cs, err = Changes(dir, Staged, "")
+	if err != nil || len(cs) != 1 || cs[0].Path != name || !reflect.DeepEqual(cs[0].Added, []Line{{2, "more"}}) {
+		t.Fatalf("staged: %+v %v", cs, err)
+	}
 }
 
 func TestGlobCharsAreLiteral(t *testing.T) {
@@ -236,6 +244,92 @@ func TestTypeChangeIsModified(t *testing.T) {
 	cs, err := Changes(dir, Worktree, "")
 	if err != nil || len(cs) != 1 || cs[0].Status != 'M' {
 		t.Fatalf("got %+v %v", cs, err)
+	}
+	if !reflect.DeepEqual(cs[0].Added, []Line{{1, "target"}}) {
+		t.Fatalf("added = %+v", cs[0].Added)
+	}
+}
+
+func TestDirReplacedByFile(t *testing.T) {
+	dir := initRepo(t)
+	write(t, dir, "foo/bar", "x\n")
+	commitAll(t, dir, "base")
+	run(t, dir, "rm", "-rq", "foo")
+	write(t, dir, "foo", "new\n")
+	commitAll(t, dir, "swap")
+	cs, err := Changes(dir, Range, "HEAD~1...HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := byPath(cs)
+	if len(cs) != 2 || m["foo/bar"].Status != 'D' || m["foo"].Status != 'A' ||
+		!reflect.DeepEqual(m["foo"].Added, []Line{{1, "new"}}) {
+		t.Fatalf("got %+v", cs)
+	}
+}
+
+func TestGitattributesCannotHideLines(t *testing.T) {
+	dir := initRepo(t)
+	write(t, dir, ".gitattributes", "*.go binary\n*.ts -diff\n")
+	write(t, dir, "a.go", "package a\n")
+	write(t, dir, "b.ts", "let x\n")
+	commitAll(t, dir, "base")
+	write(t, dir, "a.go", "package a\n// eslint-disable\n")
+	write(t, dir, "b.ts", "let x\n// eslint-disable\n")
+	for _, mode := range []Mode{Worktree, Staged} {
+		if mode == Staged {
+			run(t, dir, "add", "-A")
+		}
+		cs, err := Changes(dir, mode, "")
+		if err != nil || len(cs) != 2 {
+			t.Fatalf("mode %d: %+v %v", mode, cs, err)
+		}
+		for _, c := range cs {
+			if !reflect.DeepEqual(c.Added, []Line{{2, "// eslint-disable"}}) {
+				t.Fatalf("mode %d %s added = %+v", mode, c.Path, c.Added)
+			}
+		}
+	}
+	commitAll(t, dir, "edit")
+	cs, err := Changes(dir, Range, "HEAD~1...HEAD")
+	if err != nil || len(cs) != 2 || len(cs[0].Added) != 1 || len(cs[1].Added) != 1 {
+		t.Fatalf("range: %+v %v", cs, err)
+	}
+}
+
+func TestSubdirRepoDir(t *testing.T) {
+	dir := initRepo(t)
+	write(t, dir, "sub/s.txt", "s\n")
+	write(t, dir, "top.txt", "t\n")
+	commitAll(t, dir, "base")
+	write(t, dir, "top.txt", "t\nmore\n")
+	write(t, dir, "untracked.txt", "u\n")
+	sub := filepath.Join(dir, "sub")
+	want, err := Changes(dir, Worktree, "")
+	if err != nil || len(want) != 2 {
+		t.Fatalf("root: %+v %v", want, err)
+	}
+	got, err := Changes(sub, Worktree, "")
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("sub: %+v %v", got, err)
+	}
+	b, ok, err := FileAt(sub, "HEAD", "top.txt")
+	if err != nil || !ok || string(b) != "t\n" {
+		t.Fatalf("FileAt sub: %q %v %v", b, ok, err)
+	}
+}
+
+func TestParseAddedRejectsCombined(t *testing.T) {
+	if _, err := parseAdded("@@@ -1,1 -1,1 +1,2 @@@\n+x\n"); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestParseAddedIgnoresLaterHeaders(t *testing.T) {
+	d := "diff --git a/f b/f\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\ndiff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+y\n"
+	got, err := parseAdded(d)
+	if err != nil || !reflect.DeepEqual(got, []Line{{1, "y"}}) {
+		t.Fatalf("got %+v %v", got, err)
 	}
 }
 

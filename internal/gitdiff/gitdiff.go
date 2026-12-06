@@ -93,33 +93,53 @@ func baseArgs(repoDir string, mode Mode, rangeSpec string) ([]string, error) {
 
 var diffFlags = []string{"--no-ext-diff", "--no-textconv", "--no-color"}
 
+// topLevel resolves the repository root so every command runs from there
+// regardless of which subdirectory repoDir points at.
+func topLevel(repoDir string) (string, error) {
+	out, err := git(repoDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
 // Changes lists changed files for the mode, with added lines for each.
+// repoDir may be any directory inside the work tree; paths are relative to
+// the repository root. Untracked directory entries (e.g. nested repos) are
+// reported as a single 'A' change with the trailing slash stripped and no
+// Added lines.
 func Changes(repoDir string, mode Mode, rangeSpec string) ([]Change, error) {
+	top, err := topLevel(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	repoDir = top
 	sel, err := baseArgs(repoDir, mode, rangeSpec)
 	if err != nil {
 		return nil, err
 	}
-	args := append([]string{"diff", "--name-status", "-z", "-M"}, diffFlags...)
+	args := append([]string{"diff", "--raw", "--no-abbrev", "-z", "-M"}, diffFlags...)
 	args = append(args, sel...)
 	args = append(args, "--")
 	out, err := git(repoDir, args...)
 	if err != nil {
 		return nil, err
 	}
-	changes, err := parseNameStatus(out)
+	entries, err := parseRaw(out)
 	if err != nil {
 		return nil, err
 	}
-	for i := range changes {
-		c := &changes[i]
-		if c.Status == 'D' {
-			continue
+	var changes []Change
+	for _, e := range entries {
+		c := e.Change
+		if c.Status != 'D' {
+			added, err := addedLines(repoDir, sel, e)
+			if err != nil {
+				return nil, err
+			}
+			c.Added = added
 		}
-		added, err := addedLines(repoDir, sel, c)
-		if err != nil {
-			return nil, err
-		}
-		c.Added = added
+		changes = append(changes, c)
 	}
 	if mode == Worktree {
 		untracked, err := untrackedChanges(repoDir)
@@ -131,48 +151,105 @@ func Changes(repoDir string, mode Mode, rangeSpec string) ([]Change, error) {
 	return changes, nil
 }
 
-func parseNameStatus(out []byte) ([]Change, error) {
-	var changes []Change
+type rawEntry struct {
+	Change
+	dstMode, dstSHA string
+}
+
+// parseRaw parses `git diff --raw -z` output.
+func parseRaw(out []byte) ([]rawEntry, error) {
+	var entries []rawEntry
 	fields := strings.Split(string(out), "\x00")
 	if n := len(fields); n > 0 && fields[n-1] == "" {
 		fields = fields[:n-1]
 	}
 	for i := 0; i < len(fields); {
-		st := fields[i]
+		meta := strings.Fields(fields[i])
 		i++
-		if st == "" {
-			return nil, fmt.Errorf("gitdiff: empty status in name-status output")
+		if len(meta) != 5 || !strings.HasPrefix(meta[0], ":") {
+			return nil, fmt.Errorf("gitdiff: unexpected raw diff entry %q", fields[i-1])
 		}
+		st := meta[4]
+		e := rawEntry{dstMode: meta[1], dstSHA: meta[3]}
 		switch st[0] {
 		case 'A', 'M', 'D', 'T':
 			if i >= len(fields) {
-				return nil, fmt.Errorf("gitdiff: truncated name-status output")
+				return nil, fmt.Errorf("gitdiff: truncated diff output")
 			}
 			s := st[0]
 			if s == 'T' {
 				s = 'M'
 			}
-			changes = append(changes, Change{Path: fields[i], Status: s})
+			e.Change = Change{Path: fields[i], Status: s}
 			i++
 		case 'R', 'C':
 			if i+1 >= len(fields) {
-				return nil, fmt.Errorf("gitdiff: truncated name-status output")
+				return nil, fmt.Errorf("gitdiff: truncated diff output")
 			}
-			c := Change{OldPath: fields[i], Path: fields[i+1], Status: 'R'}
+			e.Change = Change{OldPath: fields[i], Path: fields[i+1], Status: 'R'}
 			if st[0] == 'C' {
-				c.Status = 'A'
+				e.Status = 'A'
 			}
-			changes = append(changes, c)
 			i += 2
 		default:
 			return nil, fmt.Errorf("gitdiff: unsupported status %q", st)
 		}
+		entries = append(entries, e)
 	}
-	return changes, nil
+	return entries, nil
 }
 
-func addedLines(repoDir string, sel []string, c *Change) ([]Line, error) {
-	args := append([]string{"diff", "-U0"}, diffFlags...)
+// newSideIsBinary reports whether the new-side content has a NUL in its
+// first 8000 bytes (git's own heuristic), ignoring .gitattributes.
+func newSideIsBinary(repoDir string, e rawEntry) (bool, error) {
+	if e.dstMode == "160000" { // submodule: no content
+		return true, nil
+	}
+	var data []byte
+	if strings.Trim(e.dstSHA, "0") == "" {
+		full := filepath.Join(repoDir, filepath.FromSlash(e.Path))
+		fi, err := os.Lstat(full)
+		if err != nil {
+			return false, err
+		}
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			t, err := os.Readlink(full)
+			if err != nil {
+				return false, err
+			}
+			data = []byte(t)
+		case fi.Mode().IsRegular():
+			data, err = os.ReadFile(full)
+			if err != nil {
+				return false, err
+			}
+		}
+	} else {
+		var err error
+		data, err = git(repoDir, "cat-file", "blob", e.dstSHA)
+		if err != nil {
+			return false, err
+		}
+	}
+	if len(data) > 8000 {
+		data = data[:8000]
+	}
+	return bytes.IndexByte(data, 0) >= 0, nil
+}
+
+func addedLines(repoDir string, sel []string, e rawEntry) ([]Line, error) {
+	c := &e.Change
+	bin, err := newSideIsBinary(repoDir, e)
+	if err != nil {
+		return nil, err
+	}
+	if bin {
+		return nil, nil
+	}
+	// --text defeats .gitattributes "binary"/"-diff", which would otherwise
+	// hide added lines.
+	args := append([]string{"diff", "-U0", "--text"}, diffFlags...)
 	if c.Status == 'R' {
 		args = append(args, "-M")
 	} else {
@@ -196,6 +273,13 @@ func parseAdded(diff string) ([]Line, error) {
 	inHunk := false
 	next := 0
 	for _, l := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(l, "diff --git ") {
+			inHunk = false
+			continue
+		}
+		if strings.HasPrefix(l, "@@@") {
+			return nil, fmt.Errorf("gitdiff: combined diff not supported: %q", l)
+		}
 		if strings.HasPrefix(l, "@@ ") {
 			start, err := hunkNewStart(l)
 			if err != nil {
@@ -245,6 +329,7 @@ func untrackedChanges(repoDir string) ([]Change, error) {
 		if p == "" {
 			continue
 		}
+		p = strings.TrimSuffix(p, "/")
 		c := Change{Path: p, Status: 'A'}
 		full := filepath.Join(repoDir, filepath.FromSlash(p))
 		fi, err := os.Lstat(full)
@@ -288,6 +373,11 @@ func splitLines(s string) []Line {
 // FileAt returns the content of path at ref. exists is false (with a nil
 // error) when the path is absent, or is not a file, at that ref.
 func FileAt(repoDir, ref, path string) ([]byte, bool, error) {
+	top, err := topLevel(repoDir)
+	if err != nil {
+		return nil, false, err
+	}
+	repoDir = top
 	if ref == "" || strings.HasPrefix(ref, "-") {
 		return nil, false, fmt.Errorf("gitdiff: invalid ref %q", ref)
 	}
