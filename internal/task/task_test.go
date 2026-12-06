@@ -377,6 +377,55 @@ func TestTaskHappyPath(t *testing.T) {
 	if _, err := os.Stat(out.Worktree); err != nil {
 		t.Errorf("worktree not kept: %v", err)
 	}
+	// The agent's commits were imported into RepoDir's branch, the clone's
+	// HEAD, and no import ref was left behind.
+	tip := strings.TrimSpace(tgit(t, h.repoDir, "rev-parse", "refs/heads/factory/7-add-x"))
+	if head := strings.TrimSpace(tgit(t, out.Worktree, "rev-parse", "HEAD")); tip != head {
+		t.Errorf("imported tip %s, clone HEAD %s", tip, head)
+	}
+	if got := tgit(t, h.repoDir, "show", "--name-only", "--format=", "refs/heads/factory/7-add-x"); !strings.Contains(got, "hello.txt") {
+		t.Errorf("imported commit lacks hello.txt: %q", got)
+	}
+	if got := tgit(t, h.repoDir, "for-each-ref", "refs/factory/"); got != "" {
+		t.Errorf("import refs left: %q", got)
+	}
+	if strings.Contains(tgit(t, h.repoDir, "worktree", "list"), out.Worktree) {
+		t.Error("task dir is a linked worktree of RepoDir")
+	}
+}
+
+func TestTaskCloneHeadOffBranch(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "hello.txt", "hello\n")
+		tgit(t, s.Worktree, "checkout", "-q", "-b", "elsewhere")
+		commitIn(t, s.Worktree, "more.txt", "more\n")
+		return agentJSON("done"), 0
+	}
+	_, err := h.run()
+	if err == nil || !strings.Contains(err.Error(), "HEAD") {
+		t.Fatalf("err %v", err)
+	}
+	if len(h.pushes) != 0 || len(h.gh.CreatedPRs) != 0 {
+		t.Error("pushed or opened a PR")
+	}
+}
+
+func TestTaskImportRefusesExistingBranch(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "hello.txt", "hello\n")
+		// Someone created the branch in RepoDir during the run.
+		tgit(t, h.repoDir, "branch", "factory/7-add-x", "origin/main")
+		return agentJSON("done"), 0
+	}
+	_, err := h.run()
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("err %v", err)
+	}
+	if len(h.pushes) != 0 {
+		t.Error("pushed")
+	}
 }
 
 func TestTaskRefusesNonWriter(t *testing.T) {

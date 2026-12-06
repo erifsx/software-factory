@@ -223,7 +223,9 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		"+refs/heads/"+r.base+":refs/remotes/origin/"+r.base); err != nil {
 		return fmt.Errorf("fetch origin %s: %w", r.base, err)
 	}
-	if err := worktree.Create(o.RepoDir, wt, r.branch, "origin/"+r.base); err != nil {
+	// A standalone clone (no linked worktree), so the container sees a
+	// self-contained repo; it starts at the freshly fetched origin/<base>.
+	if err := worktree.Create(o.RepoDir, wt, r.branch, r.base); err != nil {
 		return err
 	}
 	r.out.Worktree = wt
@@ -340,8 +342,12 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		return err
 	}
 
-	// 8. Frame tripwire on the branch range. Git runs in RepoDir, never in
-	// the agent-controlled worktree (whose .git file the agent can rewrite).
+	// 8. Import the agent's commits into RepoDir, then run the frame
+	// tripwire on the branch range. Host git only ever runs in RepoDir,
+	// never with the agent-controlled clone as its repository.
+	if err := r.importBranch(ctx, wt); err != nil {
+		return err
+	}
 	n, err := git(ctx, o.RepoDir, "rev-list", "--count", "origin/"+r.base+".."+r.branch)
 	if err != nil {
 		return fmt.Errorf("count commits: %w", err)
@@ -373,6 +379,42 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	}
 	r.out.PR = pr
 	r.logf("opened draft PR #%d; worktree kept at %s", pr, wt)
+	return nil
+}
+
+// importBranch fetches the clone's branch into RepoDir's refs/heads/<branch>
+// (which must not exist yet) and checks that it is the clone's HEAD. Git
+// runs in RepoDir with hooks and fsmonitor off; the clone is only a fetch
+// source.
+func (r *run) importBranch(ctx context.Context, clone string) error {
+	repoDir := r.o.RepoDir
+	if exists, err := branchExists(ctx, repoDir, r.branch); err != nil {
+		return err
+	} else if exists {
+		return fmt.Errorf("import: branch %s already exists in %s; refusing to overwrite it", r.branch, repoDir)
+	}
+	headRef := "refs/factory/import/" + r.out.RunID + "/head"
+	branchRef := "refs/heads/" + r.branch
+	defer func() { _, _ = git(context.Background(), repoDir, "update-ref", "-d", headRef) }()
+	if _, err := git(ctx, repoDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+		"--", "file://"+clone, "+HEAD:"+headRef, branchRef+":"+branchRef); err != nil {
+		return fmt.Errorf("import %s from the task clone: %w", r.branch, err)
+	}
+	tip, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", branchRef+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("import: %w", err)
+	}
+	head, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", headRef+"^{commit}")
+	if err != nil {
+		return fmt.Errorf("import: %w", err)
+	}
+	if strings.TrimSpace(tip) != strings.TrimSpace(head) {
+		_, _ = git(context.Background(), repoDir, "update-ref", "-d", branchRef)
+		return fmt.Errorf("import: the clone's HEAD (%s) is not the tip of %s (%s); the agent left HEAD elsewhere",
+			strings.TrimSpace(head), r.branch, strings.TrimSpace(tip))
+	}
+	r.logf("imported %s at %s from the task clone", r.branch, strings.TrimSpace(tip))
 	return nil
 }
 

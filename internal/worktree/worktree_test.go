@@ -105,14 +105,29 @@ func TestCreateRemove(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(p, "f")); err != nil {
 		t.Fatal(err)
 	}
+	// A standalone clone: .git is a directory, not a gitdir file.
+	if fi, err := os.Lstat(filepath.Join(p, ".git")); err != nil || !fi.IsDir() {
+		t.Fatalf(".git is not a directory: %v", err)
+	}
 	if got := strings.TrimSpace(git(t, p, "branch", "--show-current")); got != "factory/1-x" {
 		t.Errorf("branch %q", got)
 	}
+	if got := strings.TrimSpace(git(t, p, "remote")); got != "" {
+		t.Errorf("remotes %q", got)
+	}
+	for k, want := range map[string]string{
+		"user.name": "factory-agent", "user.email": "factory-agent@users.noreply.github.com", "core.hooksPath": "/dev/null",
+	} {
+		if got := strings.TrimSpace(git(t, p, "config", "--local", k)); got != want {
+			t.Errorf("%s = %q", k, got)
+		}
+	}
+	// The source repo is untouched: no worktree, no new branch.
+	if strings.Contains(git(t, repo, "worktree", "list"), p) || strings.Contains(git(t, repo, "branch"), "factory/1-x") {
+		t.Error("source repo changed")
+	}
 	if err := Create(repo, p, "factory/1-y", "main"); err == nil {
 		t.Error("second create at same path succeeded")
-	}
-	if err := Create(repo, filepath.Join(t.TempDir(), "o"), "factory/1-x", "main"); err == nil {
-		t.Error("duplicate branch succeeded")
 	}
 	if err := Remove(state, repo, p); err != nil {
 		t.Fatal(err)
@@ -120,8 +135,21 @@ func TestCreateRemove(t *testing.T) {
 	if _, err := os.Lstat(p); err == nil {
 		t.Error("path remains")
 	}
-	if strings.Contains(git(t, repo, "worktree", "list"), "wt") {
-		t.Error("worktree still registered")
+}
+
+func TestCreatePrefersOriginTrackingRef(t *testing.T) {
+	repo := newRepo(t)
+	// origin/main is ahead of the local main.
+	git(t, repo, "commit", "--allow-empty", "-m", "upstream")
+	ahead := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	git(t, repo, "update-ref", "refs/remotes/origin/main", ahead)
+	git(t, repo, "reset", "-q", "--hard", "HEAD~1")
+	p := filepath.Join(t.TempDir(), "c")
+	if err := Create(repo, p, "factory/1-x", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(git(t, p, "rev-parse", "HEAD")); got != ahead {
+		t.Errorf("clone HEAD %s, want origin/main %s", got, ahead)
 	}
 }
 
@@ -184,20 +212,19 @@ func TestRemoveGuards(t *testing.T) {
 	if err := Remove(state, repo, filepath.Join(root, "..", "..", "x")); err == nil {
 		t.Error("traversal accepted")
 	}
-	// unregistered path inside root: errors, but prunes stale entries
+	// a missing path inside root is fine; a clone inside root is removed
 	p, _ := Path(state, "o/r", 5)
-	stale, _ := Path(state, "o/r", 6)
-	if err := Create(repo, stale, "factory/6-s", "main"); err != nil {
+	if err := Remove(state, repo, p); err != nil {
+		t.Errorf("missing path: %v", err)
+	}
+	if err := Create(repo, p, "factory/5-s", "main"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(stale); err != nil {
+	if err := Remove(state, repo, p); err != nil {
 		t.Fatal(err)
 	}
-	if err := Remove(state, repo, p); err == nil {
-		t.Error("unregistered path succeeded")
-	}
-	if strings.Contains(git(t, repo, "worktree", "list"), "factory/worktrees") {
-		t.Error("stale entry not pruned")
+	if _, err := os.Lstat(p); err == nil {
+		t.Error("clone remains")
 	}
 }
 
