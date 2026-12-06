@@ -2,6 +2,7 @@ package ratify
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -40,6 +41,9 @@ type wirePayload struct {
 
 // FormatComment renders r as a PR comment body.
 func FormatComment(r Ratification) (string, error) {
+	if !principalRE.MatchString(r.Principal) {
+		return "", fmt.Errorf("invalid principal %q", r.Principal)
+	}
 	c, err := r.Payload.Canonical()
 	if err != nil {
 		return "", err
@@ -101,7 +105,7 @@ func parseBlock(inner string) (Ratification, bool) {
 		return zero, false
 	}
 	end := indexFrom(lines, 2, fence)
-	if end < 0 || lines[end+1] != fence {
+	if end < 0 || end+1 >= len(lines) || lines[end+1] != fence {
 		return zero, false
 	}
 	payload, ok := decodePayload(strings.Join(lines[2:end], "\n"))

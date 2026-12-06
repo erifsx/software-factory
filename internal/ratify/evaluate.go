@@ -2,11 +2,15 @@ package ratify
 
 import (
 	"bytes"
+	"fmt"
 	"sort"
 	"strings"
 
 	"software-factory/internal/frame"
 )
+
+// maxVerifyCalls bounds ssh-keygen invocations per Evaluate.
+const maxVerifyCalls = 64
 
 // TeamResolver lists the GitHub logins in a team ("org/team").
 type TeamResolver interface {
@@ -28,24 +32,6 @@ func Evaluate(f *frame.Frame, current Payload, rs []Ratification, allowedSigners
 	if err != nil {
 		return Status{}, err
 	}
-	var valid []Ratification
-	seen := map[string]bool{}
-	for _, r := range rs {
-		cr, err := r.Payload.Canonical()
-		if err != nil || !bytes.Equal(cr, cc) {
-			continue
-		}
-		key := strings.ToLower(r.Principal) + "\x00" + string(r.Sig)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		if Verify(cc, r.Sig, allowedSigners, r.Principal) != nil {
-			continue
-		}
-		valid = append(valid, r)
-	}
-
 	teamCache := map[string][]string{}
 	isMember := func(team, principal string) (bool, error) {
 		if teams == nil {
@@ -67,28 +53,76 @@ func Evaluate(f *frame.Frame, current Payload, rs []Ratification, allowedSigners
 		}
 		return false, nil
 	}
+	owns := func(path, principal string) (bool, error) {
+		for _, o := range f.Owners(path) {
+			if o.Login != "" && strings.EqualFold(o.Login, principal) {
+				return true, nil
+			}
+			if o.Team != "" {
+				ok, err := isMember(o.Team, principal)
+				if err != nil || ok {
+					return ok, err
+				}
+			}
+		}
+		return false, nil
+	}
+	ownsAny := func(principal string) (bool, error) {
+		for _, file := range current.Files {
+			ok, err := owns(file.Path, principal)
+			if err != nil || ok {
+				return ok, err
+			}
+		}
+		return false, nil
+	}
+
+	var valid []Ratification
+	verified := map[string]bool{}
+	tried := map[string]bool{}
+	verifyCalls := 0
+	for _, r := range rs {
+		if !principalRE.MatchString(r.Principal) || verified[r.Principal] {
+			continue
+		}
+		cr, err := r.Payload.Canonical()
+		if err != nil || !bytes.Equal(cr, cc) {
+			continue
+		}
+		ok, err := ownsAny(r.Principal)
+		if err != nil {
+			return Status{}, err
+		}
+		if !ok {
+			continue
+		}
+		key := r.Principal + "\x00" + string(r.Sig)
+		if tried[key] {
+			continue
+		}
+		tried[key] = true
+		if verifyCalls >= maxVerifyCalls {
+			return Status{}, fmt.Errorf("too many candidate ratifications")
+		}
+		verifyCalls++
+		if Verify(cc, r.Sig, allowedSigners, r.Principal) != nil {
+			continue
+		}
+		verified[r.Principal] = true
+		valid = append(valid, r)
+	}
 
 	st := Status{}
 	for _, file := range current.Files {
 		covered := false
-		owners := f.Owners(file.Path)
-	search:
 		for _, r := range valid {
-			for _, o := range owners {
-				if o.Login != "" && strings.EqualFold(o.Login, r.Principal) {
-					covered = true
-					break search
-				}
-				if o.Team != "" {
-					ok, err := isMember(o.Team, r.Principal)
-					if err != nil {
-						return Status{}, err
-					}
-					if ok {
-						covered = true
-						break search
-					}
-				}
+			ok, err := owns(file.Path, r.Principal)
+			if err != nil {
+				return Status{}, err
+			}
+			if ok {
+				covered = true
+				break
 			}
 		}
 		if !covered {

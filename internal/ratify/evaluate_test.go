@@ -274,11 +274,85 @@ func TestParseIgnoresGarbage(t *testing.T) {
 		blk("alice", js, "-----BEGIN SSH SIGNATURE-----\nAAAA"),
 		strings.Replace(blk("alice", js, sig), "```json", "```yaml", 1),
 		"<!-- factory:ratify v1 -->\n" + blk("alice", js, sig),
+		"<!-- factory:ratify v1 -->\nprincipal: alice\n```json\na\nb\nc\nd\n```\n<!-- /factory:ratify -->",
 		strings.Repeat("A", 64*1024) + blk("alice", js, sig),
 	}
 	for i, b := range bad {
 		if got := ParseComments([]string{b}); len(got) != 0 {
 			t.Errorf("case %d parsed: %+v", i, got)
 		}
+	}
+}
+
+func FuzzParseComments(f *testing.F) {
+	const sig = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----"
+	f.Add("<!-- factory:ratify v1 -->\nprincipal: alice\n```json\n{\"base_sha\":\"b\",\"files\":[],\"pr\":1,\"repo\":\"a/b\"}\n```\n```\n" + sig + "\n```\n<!-- /factory:ratify -->")
+	f.Add("<!-- factory:ratify v1 -->\nprincipal: alice\n```json\na\nb\nc\nd\n```\n<!-- /factory:ratify -->")
+	f.Add("<!-- factory:ratify v1 -->\r\n```\r\n<!-- /factory:ratify -->")
+	f.Add("")
+	f.Fuzz(func(t *testing.T, body string) { ParseComments([]string{body}) })
+}
+
+func TestFormatCommentRejectsBadPrincipal(t *testing.T) {
+	r := Ratification{Principal: "al ice\n```", Payload: payload(1, "b"), Sig: []byte("x")}
+	if _, err := FormatComment(r); err == nil {
+		t.Fatal("want error")
+	}
+}
+
+func TestEvaluateCaseVariedFailingCopyDoesNotSuppress(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	good := signAs(t, ak, "alice", p)
+	bad := good
+	bad.Principal = "ALICE" // ssh-keygen principal match is case-sensitive: fails
+	st, err := Evaluate(testFrame(t), p, []Ratification{bad, good}, allowed(t, "alice", ak), nil)
+	if err != nil || !st.Ratified {
+		t.Fatalf("st=%+v err=%v", st, err)
+	}
+}
+
+func TestEvaluateSkipsNonOwnersWithoutVerify(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	good := signAs(t, ak, "alice", p)
+	// 200 distinct non-owner candidates must not hit the verify cap.
+	var rs []Ratification
+	for i := 0; i < 200; i++ {
+		rs = append(rs, Ratification{Principal: fmt.Sprintf("user%d", i), Payload: p, Sig: []byte(fmt.Sprint(i))})
+	}
+	rs = append(rs, Ratification{Principal: "bad name", Payload: p, Sig: good.Sig})
+	rs = append(rs, good)
+	st, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
+	if err != nil || !st.Ratified {
+		t.Fatalf("st=%+v err=%v", st, err)
+	}
+}
+
+func TestEvaluateStopsAfterVerifiedPrincipal(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	good := signAs(t, ak, "alice", p)
+	rs := []Ratification{good}
+	for i := 0; i < 200; i++ { // would exceed the cap if each were verified
+		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i))})
+	}
+	st, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
+	if err != nil || !st.Ratified {
+		t.Fatalf("st=%+v err=%v", st, err)
+	}
+}
+
+func TestEvaluateVerifyCap(t *testing.T) {
+	ak := genKey(t, t.TempDir(), "alice")
+	p := payload(7, "base1", fx)
+	var rs []Ratification
+	for i := 0; i < maxVerifyCalls+1; i++ { // distinct failing sigs from an owner
+		rs = append(rs, Ratification{Principal: "alice", Payload: p, Sig: []byte(fmt.Sprint(i))})
+	}
+	rs = append(rs, signAs(t, ak, "alice", p))
+	_, err := Evaluate(testFrame(t), p, rs, allowed(t, "alice", ak), nil)
+	if err == nil || !strings.Contains(err.Error(), "too many candidate ratifications") {
+		t.Fatalf("err=%v", err)
 	}
 }
