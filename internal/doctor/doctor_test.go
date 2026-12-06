@@ -350,6 +350,8 @@ func TestSigningConfigCheck(t *testing.T) {
 			Warn, []string{"signer op", "missing"}},
 		"no signer": {&userconfig.Config{}, nil, "",
 			OK, []string{"signer not set", "op_key_ref missing"}},
+		"1password agent signer": {&userconfig.Config{Signing: userconfig.Signing{Signer: "1password"}}, nil, "",
+			Warn, []string{"signer 1password", "agent signer may reuse cached approvals; prefer op"}},
 		"mac with ref": {&userconfig.Config{Signing: userconfig.Signing{Signer: "mac", OPKeyRef: "op://W/i"}}, nil, "",
 			OK, []string{"signer mac", "op://W/i", "user config"}},
 		"bad config": {nil, errors.New("parse f.yaml: boom"), "",

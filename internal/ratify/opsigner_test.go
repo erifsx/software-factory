@@ -2,13 +2,16 @@ package ratify
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // fakeOPScript is a stand-in for the 1Password CLI. Configuration comes from
@@ -18,13 +21,17 @@ echo "op $* sock=${SSH_AUTH_SOCK:-none}" >> "$OP_FAKE_LOG"
 case "$1" in
 signout)
   if [ -n "$OP_FAKE_SIGNOUT_ERR" ]; then echo "$OP_FAKE_SIGNOUT_ERR" >&2; exit 1; fi
+  if [ -n "$OP_FAKE_SIGNOUT_FAIL_AFTER_READ" ] && [ -e "$OP_FAKE_LOG.read" ]; then echo "[ERROR] network unreachable" >&2; exit 1; fi
   exit 0;;
 read)
+  touch "$OP_FAKE_LOG.read"
   case "$2" in
   */"public key") cat "$OP_FAKE_KEY.pub"; exit 0;;
   */"private key?ssh-format=openssh")
+    if [ -n "$OP_FAKE_READ_SLEEP" ]; then exec sleep 30; fi
     if [ -n "$OP_FAKE_READ_FAIL" ]; then cat "$OP_FAKE_KEY"; echo "[ERROR] authorization denied" >&2; exit 1; fi
     if [ -n "$OP_FAKE_GARBAGE" ]; then echo "not a key"; exit 0; fi
+    if [ -n "$OP_FAKE_CRLF" ]; then awk '{printf "%s\r\n", $0}' "$OP_FAKE_KEY"; exit 0; fi
     cat "$OP_FAKE_KEY"; exit 0;;
   esac;;
 esac
@@ -76,6 +83,13 @@ func newOPFixture(t *testing.T) *opFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// Hermetic: none of the developer's own OP_* settings reach the test.
+	for _, e := range os.Environ() {
+		if k, _, _ := strings.Cut(e, "="); strings.HasPrefix(k, "OP_") {
+			t.Setenv(k, "")
+			os.Unsetenv(k)
+		}
+	}
 	t.Setenv("OP_FAKE_LOG", f.log)
 	t.Setenv("OP_FAKE_KEY", f.key)
 	t.Setenv("SSH_AUTH_SOCK", "/nonexistent/user-agent.sock")
@@ -146,13 +160,23 @@ func (f *opFixture) checkCleanup(t *testing.T) {
 		if c.Process != nil && c.ProcessState == nil {
 			t.Errorf("%s still running (not waited)", c.Path)
 		}
+		isOP := filepath.Base(c.Path) == "op"
 		for _, e := range c.Env {
 			if strings.Contains(e, "/nonexistent/user-agent.sock") {
 				t.Errorf("%s got the user's SSH_AUTH_SOCK", c.Path)
 			}
-			if strings.HasPrefix(e, "SSH_AUTH_SOCK=") && filepath.Base(c.Path) == "op" {
+			if strings.HasPrefix(e, "SSH_AUTH_SOCK=") && isOP {
 				t.Errorf("op got SSH_AUTH_SOCK: %s", e)
 			}
+			if strings.HasPrefix(e, "OP_SESSION_") {
+				t.Errorf("%s got a session token: %s", c.Path, e)
+			}
+			if strings.HasPrefix(e, "OP_") && !isOP {
+				t.Errorf("%s got %s", c.Path, e)
+			}
+		}
+		if a := os.Getenv("OP_ACCOUNT"); isOP && a != "" && !slicesContains(c.Env, "OP_ACCOUNT="+a) {
+			t.Errorf("op lacks OP_ACCOUNT: %v", c.Env)
 		}
 		if c.Env == nil {
 			t.Errorf("%s inherits the full environment", c.Path)
@@ -170,8 +194,19 @@ func (f *opFixture) checkCleanup(t *testing.T) {
 	}
 }
 
+func slicesContains(xs []string, x string) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
 func TestOPSignerSign(t *testing.T) {
 	f := newOPFixture(t)
+	t.Setenv("OP_ACCOUNT", "acme.1password.com")
+	t.Setenv("OP_SESSION_acme", "secret-session-token")
 	s := f.signer(t)
 	data := canon(t, samplePayload())
 	sig, err := s.Sign(data)
@@ -188,23 +223,85 @@ func TestOPSignerSign(t *testing.T) {
 
 	ref := "op://Personal/knin3owftzaiucrbgck62mds5e"
 	wantOP := []string{
-		"op signout sock=none",
+		"op signout --all sock=none",
 		"op read " + ref + "/private key?ssh-format=openssh sock=none",
-		"op signout sock=none",
+		"op signout --all sock=none",
+		"op signout --all sock=none",
 	}
 	if got := f.opLog(t); strings.Join(got, "\n") != strings.Join(wantOP, "\n") {
 		t.Fatalf("op calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantOP, "\n"))
 	}
 	var names []string
 	for _, c := range f.calls {
-		names = append(names, strings.SplitN(c, " ", 2)[0]+" "+strings.Fields(c)[1])
+		names = append(names, filepath.Base(strings.SplitN(c, " ", 2)[0])+" "+strings.Fields(c)[1])
 	}
-	want := []string{"op signout", "op read", "ssh-agent -D", "ssh-add -q", "ssh-add -L", "ssh-keygen -Y", "op signout"}
+	want := []string{"op signout", "op read", "op signout", "ssh-agent -D", "ssh-add -q", "ssh-add -L", "ssh-keygen -Y", "op signout"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("call order %v, want %v", names, want)
 	}
-	if !strings.Contains(f.calls[5], "-n "+Namespace) || !strings.Contains(f.calls[5], " -U ") {
-		t.Fatalf("ssh-keygen call %q", f.calls[5])
+	if !strings.Contains(f.calls[6], "-n "+Namespace) || !strings.Contains(f.calls[6], " -U ") {
+		t.Fatalf("ssh-keygen call %q", f.calls[6])
+	}
+	if !strings.Contains(f.calls[4], "-t 5 -") {
+		t.Fatalf("ssh-add call %q", f.calls[4])
+	}
+}
+
+func TestOPSignerCRLFKey(t *testing.T) {
+	f := newOPFixture(t)
+	t.Setenv("OP_FAKE_CRLF", "1")
+	data := canon(t, samplePayload())
+	sig, err := f.signer(t).Sign(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(data, sig, allowed(t, "alice", f.key), "alice"); err != nil {
+		t.Fatal(err)
+	}
+	f.checkCleanup(t)
+}
+
+// A failed final signout is an error even though the signature was made.
+func TestOPSignerFinalSignoutFails(t *testing.T) {
+	f := newOPFixture(t)
+	t.Setenv("OP_FAKE_SIGNOUT_FAIL_AFTER_READ", "1")
+	_, err := f.signer(t).Sign(canon(t, samplePayload()))
+	if !errors.Is(err, ErrSignoutFailed) || !strings.Contains(err.Error(), "run `op signout --all`") {
+		t.Fatalf("err = %v", err)
+	}
+	f.checkCleanup(t)
+	os.Remove(f.log + ".read")
+	_, err = f.signer(t).PublicKey()
+	if !errors.Is(err, ErrSignoutFailed) {
+		t.Fatalf("PublicKey err = %v", err)
+	}
+}
+
+func TestOPSignerInterrupted(t *testing.T) {
+	f := newOPFixture(t)
+	t.Setenv("OP_FAKE_READ_SLEEP", "1")
+	go func() {
+		// Wait until op read is running, then interrupt the process.
+		for i := 0; i < 500; i++ {
+			if _, err := os.Stat(f.log + ".read"); err == nil {
+				time.Sleep(50 * time.Millisecond)
+				_ = syscall.Kill(os.Getpid(), syscall.SIGINT)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	start := time.Now()
+	_, err := f.signer(t).Sign([]byte("data"))
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("err = %v", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("Sign took %v after interrupt", d)
+	}
+	f.checkCleanup(t)
+	if got := f.opLog(t); got[len(got)-1] != "op signout --all sock=none" {
+		t.Fatalf("final signout missing: %q", got)
 	}
 }
 
@@ -218,7 +315,7 @@ func TestOPSignerPublicKey(t *testing.T) {
 	if pk != strings.TrimSpace(string(want)) {
 		t.Fatalf("public key %q, want %q", pk, want)
 	}
-	if got := f.opLog(t); len(got) != 1 || got[0] != "op read op://Personal/knin3owftzaiucrbgck62mds5e/public key sock=none" {
+	if got := f.opLog(t); len(got) != 3 || got[0] != "op signout --all sock=none" || got[1] != "op read op://Personal/knin3owftzaiucrbgck62mds5e/public key sock=none" || got[2] != "op signout --all sock=none" {
 		t.Fatalf("op calls %q", got)
 	}
 }
@@ -242,7 +339,7 @@ func TestOPSignerReadFailure(t *testing.T) {
 		}
 	}
 	f.checkCleanup(t)
-	if got := f.opLog(t); got[len(got)-1] != "op signout sock=none" {
+	if got := f.opLog(t); got[len(got)-1] != "op signout --all sock=none" {
 		t.Fatalf("final signout missing: %q", got)
 	}
 }
@@ -264,7 +361,7 @@ func TestOPSignerAgentFailureCleansUp(t *testing.T) {
 		t.Fatal("agent never started")
 	}
 	f.checkCleanup(t)
-	if got := f.opLog(t); got[len(got)-1] != "op signout sock=none" {
+	if got := f.opLog(t); got[len(got)-1] != "op signout --all sock=none" {
 		t.Fatalf("final signout missing: %q", got)
 	}
 }

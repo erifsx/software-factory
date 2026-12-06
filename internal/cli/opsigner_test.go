@@ -15,6 +15,11 @@ import (
 func TestMain(m *testing.M) {
 	os.Setenv(userconfig.EnvPath, filepath.Join(os.TempDir(), "factory-cli-test-no-such-config.yaml"))
 	os.Unsetenv(userconfig.EnvOPKeyRef)
+	for _, e := range os.Environ() {
+		if k, _, _ := strings.Cut(e, "="); strings.HasPrefix(k, "OP_") {
+			os.Unsetenv(k)
+		}
+	}
 	os.Exit(m.Run())
 }
 
@@ -28,9 +33,9 @@ func fakeOP(t *testing.T, key string) (log string) {
 	script := "#!/bin/sh\n" +
 		"echo \"$*\" >> '" + log + "'\n" +
 		"case \"$1 $2\" in\n" +
-		"'signout ') exit 0;;\n" +
-		"read\\ */'public key') /bin/cat '" + key + ".pub'; exit 0;;\n" +
-		"read\\ */'private key?ssh-format=openssh') /bin/cat '" + key + "'; exit 0;;\n" +
+		"'signout --all') if [ -n \"$OP_FAKE_SIGNOUT_FAIL_AFTER_READ\" ] && [ -e '" + log + ".read' ]; then echo '[ERROR] network unreachable' >&2; exit 1; fi; exit 0;;\n" +
+		"read\\ */'public key') : > '" + log + ".read'; /bin/cat '" + key + ".pub'; exit 0;;\n" +
+		"read\\ */'private key?ssh-format=openssh') : > '" + log + ".read'; /bin/cat '" + key + "'; exit 0;;\n" +
 		"esac\n" +
 		"echo \"[ERROR] unexpected: $*\" >&2; exit 1\n"
 	bin := filepath.Join(dir, "bin")
@@ -105,8 +110,8 @@ func TestKeysAddOP(t *testing.T) {
 	if got := readSigners(t, dir); got != wantSignerLine(t, "alice", key) {
 		t.Fatalf("allowed_signers %q", got)
 	}
-	if got := lastOPRead(t, log); got != "read op://Work/abc123/public key" {
-		t.Fatalf("op call %q", got)
+	if b, _ := os.ReadFile(log); string(b) != "signout --all\nread op://Work/abc123/public key\nsignout --all\n" {
+		t.Fatalf("op calls %q", b)
 	}
 }
 
@@ -134,8 +139,8 @@ func TestOPRefResolutionOrder(t *testing.T) {
 			if _, err := runKeys(t, t.TempDir(), args...); err != nil {
 				t.Fatal(err)
 			}
-			if got := lastOPRead(t, log); got != "read "+tc.want+"/public key" {
-				t.Fatalf("op call %q", got)
+			if b, _ := os.ReadFile(log); !strings.HasSuffix(string(b), "read "+tc.want+"/public key\nsignout --all\n") {
+				t.Fatalf("op calls %q", b)
 			}
 		})
 	}
@@ -207,7 +212,7 @@ func TestRatifySignOP(t *testing.T) {
 		t.Fatalf("exit %d: %s%s", code, out, errOut)
 	}
 	b, _ := os.ReadFile(log)
-	if want := "signout\nread op://Work/abc/private key?ssh-format=openssh\nsignout\n"; string(b) != want {
+	if want := "signout --all\nread op://Work/abc/private key?ssh-format=openssh\nsignout --all\nsignout --all\n"; string(b) != want {
 		t.Fatalf("op calls %q", b)
 	}
 
@@ -218,7 +223,7 @@ func TestRatifySignOP(t *testing.T) {
 	if code != 0 || len(f.Posted) != 1 {
 		t.Fatalf("exit %d: %s%s", code, out, errOut)
 	}
-	if got := lastOPRead(t, log); got != "signout" {
+	if got := lastOPRead(t, log); got != "signout --all" {
 		t.Fatalf("last op call %q", got)
 	}
 	if b, _ := os.ReadFile(log); !strings.Contains(string(b), "read op://Cfg/abc/private key") {
@@ -261,5 +266,23 @@ func TestInitBootstrapUserConfigSigner(t *testing.T) {
 	}
 	if got := readSigners(t, dir); got != wantSignerLine(t, "alice", key) {
 		t.Fatalf("allowed_signers %q", got)
+	}
+}
+
+// A failed final op signout fails the ratification: nothing is posted and
+// the user is told to sign out by hand.
+func TestRatifySignOPSignoutFails(t *testing.T) {
+	key := genOPKey(t)
+	fakeOP(t, key)
+	t.Setenv("OP_FAKE_SIGNOUT_FAIL_AFTER_READ", "1")
+	f := newFakePR(t, signerLine(t, "alice", key))
+	useFake(t, f)
+	c := listCode(t)
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "op:op://Work/abc", "--as", "alice")
+	if code == 0 || len(f.Posted) != 0 {
+		t.Fatalf("exit %d, posted %v: %s%s", code, f.Posted, out, errOut)
+	}
+	if !strings.Contains(errOut, "op signout failed; your 1Password CLI session may still be authorized — run `op signout --all`") {
+		t.Fatalf("stderr: %s", errOut)
 	}
 }
