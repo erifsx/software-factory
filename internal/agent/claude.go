@@ -1,0 +1,62 @@
+package agent
+
+import (
+	"strconv"
+)
+
+// Claude drives Claude Code (`claude -p`).
+type Claude struct{}
+
+// Name implements Agent.
+func (Claude) Name() string { return "claude" }
+
+// Command implements Agent. --dangerously-skip-permissions is used only in
+// the container; on the host edits are auto-accepted and everything else
+// is denied.
+func (Claude) Command(r Request) []string {
+	a := []string{"claude", "-p", "--output-format", "json"}
+	if r.Sandbox == SandboxContainer {
+		a = append(a, "--dangerously-skip-permissions")
+	} else {
+		a = append(a, "--permission-mode", "acceptEdits")
+	}
+	a = append(a, "--no-session-persistence")
+	if r.MaxTurns > 0 {
+		a = append(a, "--max-turns", strconv.Itoa(r.MaxTurns))
+	}
+	if r.MaxCostUSD > 0 {
+		a = append(a, "--max-budget-usd", formatCost(r.MaxCostUSD))
+	}
+	if r.Model != "" {
+		a = append(a, "--model", r.Model)
+	}
+	return append(a, r.Prompt)
+}
+
+// Parse implements Agent. It takes the last object with type "result",
+// which covers --output-format json (one object) as well as stream-json and
+// verbose array output.
+func (c Claude) Parse(stdout []byte) (Result, error) {
+	var found bool
+	var res Result
+	for _, m := range objects(stdout) {
+		if str(m, "type") != "result" {
+			continue
+		}
+		found = true
+		res = Result{Summary: str(m, "result")}
+		if v, ok := num(m, "total_cost_usd"); ok {
+			res.CostUSD = v
+		}
+		if v, ok := num(m, "num_turns"); ok {
+			res.Turns = int(v)
+		}
+	}
+	if !found {
+		return Result{}, malformed(c.Name(), `"result" object`, stdout)
+	}
+	return res, nil
+}
+
+// formatCost renders a dollar cap without trailing zeros.
+func formatCost(c float64) string { return strconv.FormatFloat(c, 'f', -1, 64) }
