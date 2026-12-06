@@ -31,10 +31,9 @@ type Owner struct {
 }
 
 type entry struct {
-	raw     string // pattern as written
-	glob    string // doublestar pattern, no leading slash, no trailing slash
-	dirOnly bool
-	owners  []Owner
+	raw    string // pattern as written
+	glob   string // doublestar pattern, no leading slash, no trailing slash
+	owners []Owner
 }
 
 // Frame is the ordered list of entries between the frame markers.
@@ -47,7 +46,7 @@ func ParseFrame(codeowners []byte) (*Frame, error) {
 	text := strings.ReplaceAll(string(codeowners), "\r\n", "\n")
 	f := &Frame{}
 	state := 0 // 0 before begin, 1 inside, 2 after end
-	for _, line := range strings.Split(text, "\n") {
+	for n, line := range strings.Split(text, "\n") {
 		line = strings.TrimSpace(line)
 		switch state {
 		case 0:
@@ -59,7 +58,11 @@ func ParseFrame(codeowners []byte) (*Frame, error) {
 				state = 2
 				continue
 			}
-			if e, ok := parseEntry(line); ok {
+			e, ok, err := parseEntry(line)
+			if err != nil {
+				return nil, fmt.Errorf("CODEOWNERS line %d: %w", n+1, err)
+			}
+			if ok {
 				f.entries = append(f.entries, e)
 			}
 		}
@@ -73,9 +76,9 @@ func ParseFrame(codeowners []byte) (*Frame, error) {
 	return f, nil
 }
 
-func parseEntry(line string) (entry, bool) {
+func parseEntry(line string) (entry, bool, error) {
 	if line == "" || strings.HasPrefix(line, "#") {
-		return entry{}, false
+		return entry{}, false, nil
 	}
 	fields := strings.Fields(line)
 	e := entry{raw: fields[0]}
@@ -89,20 +92,27 @@ func parseEntry(line string) (entry, bool) {
 	}
 	p := e.raw
 	if strings.HasSuffix(p, "/") {
-		e.dirOnly = true
 		p = strings.TrimRight(p, "/")
 	}
 	if p == "" {
-		return entry{}, false
+		return entry{}, false, fmt.Errorf("invalid pattern %q", e.raw)
+	}
+	if strings.HasPrefix(p, "//") {
+		return entry{}, false, fmt.Errorf("invalid pattern %q: starts with //", e.raw)
 	}
 	// A slash at the start or in the middle anchors the pattern to the root.
+	// Note: `docs/*` intentionally also covers nested files (gitignore
+	// semantics, safe over-inclusion), unlike GitHub's CODEOWNERS docs.
 	if strings.Contains(p, "/") {
 		p = strings.TrimPrefix(p, "/")
 	} else {
 		p = "**/" + p
 	}
+	if !doublestar.ValidatePattern(p) {
+		return entry{}, false, fmt.Errorf("invalid pattern %q", e.raw)
+	}
 	e.glob = p
-	return e, true
+	return e, true, nil
 }
 
 func parseOwner(tok string) (Owner, bool) {
@@ -117,7 +127,6 @@ func parseOwner(tok string) (Owner, bool) {
 }
 
 func normalize(path string) string {
-	path = strings.ReplaceAll(path, "\\", "/")
 	for {
 		switch {
 		case strings.HasPrefix(path, "./"):
@@ -130,8 +139,7 @@ func normalize(path string) string {
 	}
 }
 
-// matches reports whether the entry covers path: either the path itself (as a
-// file) or any ancestor directory of it.
+// matches reports whether the entry covers path: the path itself or any ancestor directory of it.
 func (e entry) matches(path string) bool {
 	if path == "" {
 		return false
@@ -144,9 +152,8 @@ func (e entry) matches(path string) bool {
 			return true
 		}
 	}
-	if e.dirOnly {
-		return false
-	}
+	// Directory-only entries also match the bare directory path: a file or
+	// symlink at that path is a known bypass, and over-inclusion is safe.
 	ok, _ := doublestar.Match(e.glob, path)
 	return ok
 }

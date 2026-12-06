@@ -52,7 +52,7 @@ func TestOwnersLastMatchWins(t *testing.T) {
 }
 
 func TestPatternSemantics(t *testing.T) {
-	in := "# factory:frame-begin\n/Makefile @a\neslint.config.* @a\n/.factory/ @a\ndocs/build @a\n/.claude/settings.json @a\nbuild/ @a\n# factory:frame-end\n"
+	in := "# factory:frame-begin\n/Makefile @a\neslint.config.* @a\n/.factory/ @a\n/.claude/hooks/ @a\n/.github/workflows/ @a\ndocs/build @a\n/.claude/settings.json @a\nbuild/ @a\n# factory:frame-end\n"
 	f, err := ParseFrame([]byte(in))
 	if err != nil {
 		t.Fatal(err)
@@ -65,14 +65,16 @@ func TestPatternSemantics(t *testing.T) {
 		"eslint.config.mjs":       true,
 		"web/eslint.config.js":    true,
 		".factory/x/y.json":       true,
-		".factory":                false,
+		".factory":                true,
+		".claude/hooks":           true,
+		".github/workflows":       true,
 		"docs/build":              true,
 		"docs/build/out.txt":      true,
-		"x/docs/build":            false,
+		"x/docs/build":            true, // unanchored build/
 		".claude/settings.json":   true,
 		".claude/settings.json.x": false,
 		"a/build/b.txt":           true,
-		"build":                   false,
+		"build":                   true,
 		"src/main.go":             false,
 	}
 	for p, want := range cases {
@@ -108,5 +110,24 @@ func TestMissingRequired(t *testing.T) {
 	want := []string{"/.github/CODEOWNERS", "/.github/workflows/", "/.claude/settings.json", "/.claude/hooks/", "/AGENTS.md", "/Makefile"}
 	if got := f.MissingRequired(); !reflect.DeepEqual(got, want) {
 		t.Errorf("got %v want %v", got, want)
+	}
+}
+
+func TestInvalidPatterns(t *testing.T) {
+	for _, p := range []string{"/.factory[", "/", "//foo"} {
+		_, err := ParseFrame([]byte("# factory:frame-begin\n" + p + " @a\n# factory:frame-end\n"))
+		if err == nil || !strings.Contains(err.Error(), "line 2") {
+			t.Errorf("pattern %q: want line-numbered error, got %v", p, err)
+		}
+	}
+}
+
+func TestUnanchoredOwners(t *testing.T) {
+	f, err := ParseFrame([]byte("# factory:frame-begin\neslint.config.* @org/web\n# factory:frame-end\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Owners("web/eslint.config.js"); !reflect.DeepEqual(got, []Owner{{Team: "org/web"}}) {
+		t.Errorf("got %v", got)
 	}
 }
