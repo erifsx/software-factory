@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +22,7 @@ import (
 // while parsing flags, before it creates the container.
 const envFileGrace = 2 * time.Second
 
-// killTimeout bounds the `docker kill` issued on timeout or cancel.
+// killTimeout bounds each `docker kill` / `docker rm -f` issued on timeout or cancel.
 const killTimeout = 10 * time.Second
 
 // DockerRunner runs the command in a container with exactly two mounts,
@@ -29,15 +30,19 @@ const killTimeout = 10 * time.Second
 // values are passed through a 0600 env file in a 0700 temp dir, never on the
 // command line.
 type DockerRunner struct {
-	Docker   string // docker binary; "docker" when empty
-	UID, GID int
-	TmpRoot  string // parent of the env-file dir; os.TempDir() when empty
+	Docker       string // docker binary; "docker" when empty
+	UID, GID     int
+	TmpRoot      string   // parent of the env-file dir; os.TempDir() when empty
+	AllowedRoots []string // Worktree and Scratch must lie strictly inside one of these
 }
 
-// NewDockerRunner returns a DockerRunner for the current user.
-func NewDockerRunner() DockerRunner {
-	return DockerRunner{Docker: "docker", UID: os.Getuid(), GID: os.Getgid()}
+// NewDockerRunner returns a DockerRunner for the current user whose mounts
+// must lie inside allowedRoots (normally the factory state dir).
+func NewDockerRunner(allowedRoots ...string) DockerRunner {
+	return DockerRunner{Docker: "docker", UID: os.Getuid(), GID: os.Getgid(), AllowedRoots: allowedRoots}
 }
+
+var containerNameRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // Args returns the full `docker run ...` argv (without the binary). It is
 // pure and contains no Env values.
@@ -62,7 +67,18 @@ func (d DockerRunner) Args(s Spec, envFile string) []string {
 
 // Run implements Runner. The env file is deleted once the container writes
 // its first byte or after a short grace period, and always before Run
-// returns. On timeout or cancel the container is killed with `docker kill`.
+// returns. On timeout or cancel the container is killed with `docker kill`,
+// the docker client's process group is killed, and the container is then
+// removed with `docker rm -f`.
+//
+// Mounts are checked with CheckMounts against AllowedRoots (TmpRoot is also
+// denied), and the resolved paths are what docker receives.
+//
+// Failures of the docker client itself (daemon down, image missing, invalid
+// option, command not found or not executable in the container) are not
+// returned as an error: `docker run` reports them as exit codes 125, 126
+// and 127 in Result.ExitCode, indistinguishable from the agent exiting with
+// those codes.
 func (d DockerRunner) Run(ctx context.Context, s Spec) (Result, error) {
 	fail := Result{ExitCode: -1}
 	if s.Image == "" || strings.HasPrefix(s.Image, "-") {
@@ -71,8 +87,17 @@ func (d DockerRunner) Run(ctx context.Context, s Spec) (Result, error) {
 	if len(s.Cmd) == 0 {
 		return fail, errors.New("sandbox: empty command")
 	}
-	if err := CheckMounts(s); err != nil {
+	var deny []string
+	if d.TmpRoot != "" {
+		deny = append(deny, d.TmpRoot)
+	}
+	wt, scr, err := resolveMounts(s, d.AllowedRoots, deny)
+	if err != nil {
 		return fail, err
+	}
+	s.Worktree, s.Scratch = wt, scr
+	if s.Name != "" && !containerNameRE.MatchString(s.Name) {
+		return fail, fmt.Errorf("sandbox: invalid container name %q", s.Name)
 	}
 	content, err := envFileContent(s.Env)
 	if err != nil {
@@ -114,13 +139,17 @@ func (d DockerRunner) Run(ctx context.Context, s Spec) (Result, error) {
 
 	timer := time.AfterFunc(envFileGrace, cleanup)
 	defer timer.Stop()
-	stop := func() {
-		kctx, cancel := context.WithTimeout(context.Background(), killTimeout)
-		defer cancel()
-		k := exec.CommandContext(kctx, bin, "kill", s.Name)
-		_ = k.Run()
+	docker := func(args ...string) func() {
+		return func() {
+			kctx, cancel := context.WithTimeout(context.Background(), killTimeout)
+			defer cancel()
+			_ = exec.CommandContext(kctx, bin, args...).Run()
+		}
 	}
-	return runCmd(ctx, cmd, s.Timeout, stop)
+	return runCmd(ctx, cmd, s.Timeout, killHooks{
+		before: docker("kill", s.Name),
+		after:  docker("rm", "-f", s.Name),
+	})
 }
 
 // envFileContent renders env as sorted KEY=VALUE lines. Values containing a

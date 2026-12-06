@@ -62,41 +62,95 @@ func TestDockerArgsNoSecrets(t *testing.T) {
 	}
 }
 
+// mustDir creates dir (and parents) and returns it.
+func mustDir(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func resolved(t *testing.T, p string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func TestCheckMounts(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatalf("home: %v", err)
 	}
-	ok1 := filepath.Join(t.TempDir(), "wt")
-	ok2 := filepath.Join(t.TempDir(), "scratch")
-	for _, d := range []string{ok1, ok2} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	root := t.TempDir()
+	wt := mustDir(t, filepath.Join(root, "worktrees", "o-r", "7"))
+	scr := mustDir(t, filepath.Join(root, "runs", "x", "scratch"))
+	outside := t.TempDir()
+	file := filepath.Join(root, "afile")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
+	escape := filepath.Join(root, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Fatal(err)
+	}
+	sshDir := filepath.Join(root, "ssh-agent")
+	mustDir(t, filepath.Join(sshDir, "sub"))
+	if err := os.WriteFile(filepath.Join(sshDir, "agent.sock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSH_AUTH_SOCK", filepath.Join(sshDir, "agent.sock"))
+	intoSock := filepath.Join(root, "into-sock")
+	if err := os.Symlink(filepath.Join(sshDir, "sub"), intoSock); err != nil {
+		t.Fatal(err)
+	}
+	intoVarRun := filepath.Join(root, "into-var-run")
+	if err := os.Symlink("/var/run", intoVarRun); err != nil {
+		t.Fatal(err)
+	}
+	strict := []string{root}
+	// everywhere allows any path, so only the denylist can reject.
+	everywhere := []string{"/"}
+
 	cases := []struct {
 		name     string
 		wt, scr  string
+		roots    []string
 		wantFail bool
 	}{
-		{"tempdirs ok", ok1, ok2, false},
-		{"home worktree", home, ok2, true},
-		{"home scratch", ok1, home, true},
-		{"home trailing slash", home + "/", ok2, true},
-		{"parent of home", filepath.Dir(home), ok2, true},
-		{"root", "/", ok2, true},
-		{"ssh", filepath.Join(home, ".ssh", "x"), ok2, true},
-		{"docker sock", "/var/run/docker.sock", ok2, true},
-		{"docker sock dir", filepath.Join(ok1, "docker.sock"), ok2, true},
-		{"1password", filepath.Join(home, "Library", "Group Containers", "2BUA8C4S2C.com.1password", "t"), ok2, true},
-		{"relative", "wt", ok2, true},
-		{"empty worktree", "", ok2, true},
-		{"empty scratch", ok1, "", true},
-		{"colon", ok1 + ":/etc", ok2, true},
+		{"inside allowed root", wt, scr, strict, false},
+		{"root via symlinked path", wt, scr, []string{root + "/./"}, false},
+		{"no roots", wt, scr, nil, true},
+		{"equals allowed root", root, scr, strict, true},
+		{"outside allowed roots", outside, scr, strict, true},
+		{"symlink escaping root", escape, scr, strict, true},
+		{"non-existent", filepath.Join(root, "nope"), scr, strict, true},
+		{"file not dir", wt, file, strict, true},
+		{"relative", "wt", scr, everywhere, true},
+		{"empty worktree", "", scr, everywhere, true},
+		{"empty scratch", wt, "", everywhere, true},
+		{"colon", wt + ":/etc", scr, everywhere, true},
+		{"filesystem root", "/", scr, everywhere, true},
+		{"home", home, scr, everywhere, true},
+		{"home trailing slash", home + "/", scr, everywhere, true},
+		{"home upper case", strings.ToUpper(home), scr, everywhere, true},
+		{"parent of home", filepath.Dir(home), scr, everywhere, true},
+		{"var run", "/var/run", scr, everywhere, true},
+		{"tmp", "/tmp", scr, everywhere, true},
+		{"os tempdir", os.TempDir(), scr, everywhere, true},
+		{"ssh agent dir", sshDir, scr, everywhere, true},
+		{"symlink into ssh agent dir", intoSock, scr, everywhere, true},
+		{"symlink to var run", intoVarRun, scr, everywhere, true},
+		{"ssh name", mustDir(t, filepath.Join(root, "x", ".SSH", "k")), scr, everywhere, true},
+		{"docker sock name", mustDir(t, filepath.Join(root, "Docker.Sock")), scr, everywhere, true},
+		{"1password name", mustDir(t, filepath.Join(root, "Group Containers", "2BUA8C4S2C.com.1password")), scr, everywhere, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			err := CheckMounts(Spec{Worktree: c.wt, Scratch: c.scr})
+			err := CheckMounts(Spec{Worktree: c.wt, Scratch: c.scr}, c.roots)
 			if c.wantFail && err == nil {
 				t.Fatalf("CheckMounts(%q, %q) = nil, want error", c.wt, c.scr)
 			}
@@ -112,11 +166,12 @@ func TestCheckMountsSymlinkToHome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("home: %v", err)
 	}
-	link := filepath.Join(t.TempDir(), "h")
+	root := t.TempDir()
+	link := filepath.Join(root, "h")
 	if err := os.Symlink(home, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckMounts(Spec{Worktree: link, Scratch: t.TempDir()}); err == nil {
+	if err := CheckMounts(Spec{Worktree: link, Scratch: mustDir(t, filepath.Join(root, "s"))}, []string{"/"}); err == nil {
 		t.Fatal("symlink to $HOME accepted")
 	}
 }
@@ -135,6 +190,10 @@ if [ "$1" = kill ]; then
   echo "kill $2" >> "$log"
   exit 0
 fi
+if [ "$1" = rm ]; then
+  echo "rm $2 $3" >> "$log"
+  exit 0
+fi
 env=""
 prev=""
 for a in "$@"; do
@@ -151,7 +210,7 @@ else
 fi
 echo "envfile $env" >> "$log"
 echo "argv $*" >> "$log"
-echo started
+[ -n "$FAKE_QUIET" ] || echo started
 sleep "${FAKE_SLEEP:-0.3}"
 if [ -f "$env" ]; then echo "exists-later yes" >> "$log"; else echo "exists-later no" >> "$log"; fi
 exit "${FAKE_EXIT:-0}"
@@ -177,9 +236,11 @@ func readLog(t *testing.T, log string) map[string]string {
 	return m
 }
 
-func mountDirs(t *testing.T) (wt, scr string) {
+// mountDirs returns an allowed root with a worktree and a scratch dir in it.
+func mountDirs(t *testing.T) (roots []string, wt, scr string) {
 	t.Helper()
-	return t.TempDir(), t.TempDir()
+	root := t.TempDir()
+	return []string{root}, mustDir(t, filepath.Join(root, "wt")), mustDir(t, filepath.Join(root, "scratch"))
 }
 
 func TestDockerEnvFileRemoved(t *testing.T) {
@@ -187,23 +248,29 @@ func TestDockerEnvFileRemoved(t *testing.T) {
 		name      string
 		sleep     string
 		exit      string
+		quiet     bool
 		timeout   time.Duration
 		wantExit  int
 		wantTimed bool
 	}{
-		{"success", "0.3", "0", 5 * time.Second, 0, false},
-		{"nonzero", "0.3", "3", 5 * time.Second, 3, false},
-		{"timeout", "30", "0", 500 * time.Millisecond, -1, true},
+		{"success", "0.3", "0", false, 5 * time.Second, 0, false},
+		{"nonzero", "0.3", "3", false, 5 * time.Second, 3, false},
+		// No output: the 2s grace timer must remove the file mid-run.
+		{"silent past grace", "2.6", "0", true, 10 * time.Second, 0, false},
+		{"timeout", "30", "0", false, 500 * time.Millisecond, -1, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			bin, log := fakeDocker(t)
 			t.Setenv("FAKE_SLEEP", c.sleep)
 			t.Setenv("FAKE_EXIT", c.exit)
+			if c.quiet {
+				t.Setenv("FAKE_QUIET", "1")
+			}
 			tmpRoot := t.TempDir()
-			wt, scr := mountDirs(t)
+			roots, wt, scr := mountDirs(t)
 			var out bytes.Buffer
-			d := DockerRunner{Docker: bin, UID: 501, GID: 20, TmpRoot: tmpRoot}
+			d := DockerRunner{Docker: bin, UID: 501, GID: 20, TmpRoot: tmpRoot, AllowedRoots: roots}
 			res, err := d.Run(context.Background(), Spec{
 				Image: "img", Worktree: wt, Scratch: scr, Name: "factory-test-1",
 				Env:     map[string]string{"TOKEN": secretA, "FACTORY_RUN": "1"},
@@ -230,6 +297,12 @@ func TestDockerEnvFileRemoved(t *testing.T) {
 			if strings.Contains(m["argv"], secretA) {
 				t.Fatalf("secret on docker argv: %s", m["argv"])
 			}
+			if !strings.Contains(m["argv"], "-v "+resolved(t, wt)+":/work -v "+resolved(t, scr)+":/scratch") {
+				t.Fatalf("docker not given resolved mounts: %s", m["argv"])
+			}
+			if !c.wantTimed && m["exists-later"] != "no" {
+				t.Fatalf("env file still present while container ran: %v", m)
+			}
 			env := m["envfile"]
 			if !strings.HasPrefix(env, tmpRoot) {
 				t.Fatalf("env file %s not under TmpRoot %s", env, tmpRoot)
@@ -244,8 +317,11 @@ func TestDockerEnvFileRemoved(t *testing.T) {
 			if len(entries) != 0 {
 				t.Fatalf("TmpRoot not empty: %v", entries)
 			}
-			if c.wantTimed && m["kill"] != "factory-test-1" {
-				t.Fatalf("docker kill not run on timeout: %v", m)
+			if c.wantTimed && (m["kill"] != "factory-test-1" || m["rm"] != "-f factory-test-1") {
+				t.Fatalf("docker kill / rm -f not run on timeout: %v", m)
+			}
+			if !c.wantTimed && (m["kill"] != "" || m["rm"] != "") {
+				t.Fatalf("docker kill / rm run without timeout: %v", m)
 			}
 		})
 	}
@@ -253,8 +329,8 @@ func TestDockerEnvFileRemoved(t *testing.T) {
 
 func TestDockerEnvFileRemovedOnStartFailure(t *testing.T) {
 	tmpRoot := t.TempDir()
-	wt, scr := mountDirs(t)
-	d := DockerRunner{Docker: filepath.Join(t.TempDir(), "no-such-docker"), UID: 1, GID: 1, TmpRoot: tmpRoot}
+	roots, wt, scr := mountDirs(t)
+	d := DockerRunner{Docker: filepath.Join(t.TempDir(), "no-such-docker"), UID: 1, GID: 1, TmpRoot: tmpRoot, AllowedRoots: roots}
 	_, err := d.Run(context.Background(), Spec{
 		Image: "img", Worktree: wt, Scratch: scr,
 		Env: map[string]string{"TOKEN": secretA}, Cmd: []string{"agent"},
@@ -273,8 +349,8 @@ func TestDockerEnvFileRemovedOnStartFailure(t *testing.T) {
 func TestDockerEnvValidation(t *testing.T) {
 	bin, _ := fakeDocker(t)
 	tmpRoot := t.TempDir()
-	wt, scr := mountDirs(t)
-	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: tmpRoot}
+	roots, wt, scr := mountDirs(t)
+	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: tmpRoot, AllowedRoots: roots}
 	cases := []struct {
 		name    string
 		env     map[string]string
@@ -309,23 +385,54 @@ func TestDockerEnvValidation(t *testing.T) {
 
 func TestDockerRunRejectsBadMounts(t *testing.T) {
 	bin, log := fakeDocker(t)
-	home, _ := os.UserHomeDir()
-	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: t.TempDir()}
-	_, err := d.Run(context.Background(), Spec{Image: "img", Worktree: home, Scratch: t.TempDir(), Cmd: []string{"x"}})
-	if err == nil {
-		t.Fatal("Run accepted $HOME as worktree")
+	roots, wt, scr := mountDirs(t)
+	tmpRoot := mustDir(t, filepath.Join(roots[0], "envtmp"))
+	cases := map[string]DockerRunner{
+		"no allowed roots":     {Docker: bin, UID: 1, GID: 1, TmpRoot: t.TempDir()},
+		"mount equals TmpRoot": {Docker: bin, UID: 1, GID: 1, TmpRoot: wt, AllowedRoots: roots},
+		"mount holds TmpRoot":  {Docker: bin, UID: 1, GID: 1, TmpRoot: mustDir(t, filepath.Join(scr, "t")), AllowedRoots: roots},
+		"TmpRoot holds mount":  {Docker: bin, UID: 1, GID: 1, TmpRoot: tmpRoot, AllowedRoots: roots},
+	}
+	for name, d := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := Spec{Image: "img", Worktree: wt, Scratch: scr, Cmd: []string{"x"}}
+			if name == "TmpRoot holds mount" {
+				s.Scratch = mustDir(t, filepath.Join(tmpRoot, "s"))
+			}
+			if _, err := d.Run(context.Background(), s); err == nil {
+				t.Fatal("Run accepted a bad mount")
+			}
+			if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("docker was invoked despite bad mount")
+			}
+		})
+	}
+}
+
+func TestDockerNameValidation(t *testing.T) {
+	bin, log := fakeDocker(t)
+	roots, wt, scr := mountDirs(t)
+	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: t.TempDir(), AllowedRoots: roots}
+	for _, name := range []string{"-rm", "--privileged", "a b", "x;y", ".hidden", "_x", "a/b"} {
+		_, err := d.Run(context.Background(), Spec{Name: name, Image: "img", Worktree: wt, Scratch: scr, Cmd: []string{"x"}})
+		if err == nil {
+			t.Fatalf("name %q accepted", name)
+		}
 	}
 	if _, err := os.Stat(log); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("docker was invoked despite bad mount")
+		t.Fatal("docker was invoked despite invalid name")
+	}
+	if _, err := d.Run(context.Background(), Spec{Name: "factory-20261206T000000Z-7-a1b2c3", Image: "img", Worktree: wt, Scratch: scr, Cmd: []string{"x"}}); err != nil {
+		t.Fatalf("valid name rejected: %v", err)
 	}
 }
 
 func TestHostRunnerEnvMinimal(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
 	t.Setenv("GH_TOKEN", "gh-parent-token")
-	wt, scr := mountDirs(t)
+	roots, wt, scr := mountDirs(t)
 	var out bytes.Buffer
-	res, err := HostRunner{}.Run(context.Background(), Spec{
+	res, err := HostRunner{AllowedRoots: roots}.Run(context.Background(), Spec{
 		Worktree: wt, Scratch: scr,
 		Env:    map[string]string{"FACTORY_RUN": "1"},
 		Cmd:    []string{"sh", "-c", "env; echo PWD_IS=$(pwd -P)"},
@@ -335,7 +442,7 @@ func TestHostRunnerEnvMinimal(t *testing.T) {
 		t.Fatalf("Run = %+v, %v; out=%s", res, err, out.String())
 	}
 	got := out.String()
-	for _, want := range []string{"FACTORY_RUN=1\n", "HOME=" + scr + "\n"} {
+	for _, want := range []string{"FACTORY_RUN=1\n", "HOME=" + resolved(t, scr) + "\n"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("child env missing %q:\n%s", want, got)
 		}
@@ -352,8 +459,8 @@ func TestHostRunnerEnvMinimal(t *testing.T) {
 }
 
 func TestHostRunnerExitCode(t *testing.T) {
-	wt, scr := mountDirs(t)
-	res, err := HostRunner{}.Run(context.Background(), Spec{
+	roots, wt, scr := mountDirs(t)
+	res, err := HostRunner{AllowedRoots: roots}.Run(context.Background(), Spec{
 		Worktree: wt, Scratch: scr, Cmd: []string{"sh", "-c", "exit 7"},
 	})
 	if err != nil || res.ExitCode != 7 || res.TimedOut {
@@ -362,10 +469,10 @@ func TestHostRunnerExitCode(t *testing.T) {
 }
 
 func TestTimeoutKills(t *testing.T) {
-	wt, scr := mountDirs(t)
+	roots, wt, scr := mountDirs(t)
 	pidFile := filepath.Join(scr, "pid")
 	start := time.Now()
-	res, err := HostRunner{}.Run(context.Background(), Spec{
+	res, err := HostRunner{AllowedRoots: roots}.Run(context.Background(), Spec{
 		Worktree: wt, Scratch: scr,
 		// The shell forks a child sleep, so the whole process group must die.
 		Cmd:     []string{"sh", "-c", "echo $$ > " + pidFile + "; sleep 30; echo done"},
@@ -402,10 +509,10 @@ func TestTimeoutKills(t *testing.T) {
 }
 
 func TestHostRunnerCancel(t *testing.T) {
-	wt, scr := mountDirs(t)
+	roots, wt, scr := mountDirs(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
-	res, err := HostRunner{}.Run(ctx, Spec{Worktree: wt, Scratch: scr, Cmd: []string{"sleep", "30"}})
+	res, err := HostRunner{AllowedRoots: roots}.Run(ctx, Spec{Worktree: wt, Scratch: scr, Cmd: []string{"sleep", "30"}})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run err = %v, want context.Canceled (res %+v)", err, res)
 	}
@@ -417,10 +524,10 @@ func TestHostRunnerCancel(t *testing.T) {
 func TestDockerCancelKillsContainer(t *testing.T) {
 	bin, log := fakeDocker(t)
 	t.Setenv("FAKE_SLEEP", "30")
-	wt, scr := mountDirs(t)
+	roots, wt, scr := mountDirs(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(300*time.Millisecond, cancel)
-	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: t.TempDir()}
+	d := DockerRunner{Docker: bin, UID: 1, GID: 1, TmpRoot: t.TempDir(), AllowedRoots: roots}
 	_, err := d.Run(ctx, Spec{Image: "img", Worktree: wt, Scratch: scr, Cmd: []string{"agent"}})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run err = %v, want context.Canceled", err)
@@ -429,7 +536,17 @@ func TestDockerCancelKillsContainer(t *testing.T) {
 	if !strings.HasPrefix(m["kill"], "factory-") {
 		t.Fatalf("docker kill not run with a generated name: %v", m)
 	}
+	if m["rm"] != "-f "+m["kill"] {
+		t.Fatalf("docker rm -f not run after cancel: %v", m)
+	}
 	if !strings.Contains(m["argv"], "--name "+m["kill"]) {
 		t.Fatalf("killed name %q not the one passed to run: %s", m["kill"], m["argv"])
+	}
+}
+
+func TestHostRunnerRequiresAllowedRoots(t *testing.T) {
+	_, wt, scr := mountDirs(t)
+	if _, err := (HostRunner{}).Run(context.Background(), Spec{Worktree: wt, Scratch: scr, Cmd: []string{"true"}}); err == nil {
+		t.Fatal("HostRunner without AllowedRoots ran")
 	}
 }
