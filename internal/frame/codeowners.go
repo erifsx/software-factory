@@ -10,8 +10,11 @@ import (
 )
 
 const (
-	beginMarker = "# factory:frame-begin"
-	endMarker   = "# factory:frame-end"
+	// CodeownersPath is where the frame lives, relative to the repo root.
+	CodeownersPath = ".github/CODEOWNERS"
+	// BeginMarker and EndMarker delimit the frame block in CODEOWNERS.
+	BeginMarker = "# factory:frame-begin"
+	EndMarker   = "# factory:frame-end"
 )
 
 var requiredEntries = []string{
@@ -50,11 +53,11 @@ func ParseFrame(codeowners []byte) (*Frame, error) {
 		line = strings.TrimSpace(line)
 		switch state {
 		case 0:
-			if line == beginMarker {
+			if line == BeginMarker {
 				state = 1
 			}
 		case 1:
-			if line == endMarker {
+			if line == EndMarker {
 				state = 2
 				continue
 			}

@@ -210,7 +210,7 @@ func configChecks(env Env, cfg *config.Config) []Result {
 			rs = append(rs, Result{"config", OK, ".factory/config.yaml is valid", ""})
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(env.Root, ".github", "CODEOWNERS"))
+	data, err := os.ReadFile(filepath.Join(env.Root, filepath.FromSlash(frame.CodeownersPath)))
 	if err != nil {
 		return append(rs, Result{"frame", Fail, "cannot read .github/CODEOWNERS: " + err.Error(), `run "factory init"`})
 	}

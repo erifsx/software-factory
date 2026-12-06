@@ -10,9 +10,8 @@ import (
 )
 
 const (
-	codeownersPath = ".github/CODEOWNERS"
-	bannedPath     = ".factory/banned-text.json"
-	pinsPath       = ".factory/json-pins.json"
+	bannedPath = ".factory/banned-text.json"
+	pinsPath   = ".factory/json-pins.json"
 )
 
 // Report is the combined result of a frame check.
@@ -124,27 +123,27 @@ func Check(repoDir string, mode gitdiff.Mode, rangeSpec string) (Report, error) 
 	}
 
 	// Head frame: must exist, parse and carry every required entry.
-	co, err := fs.ReadFile(headCfg, codeownersPath)
+	co, err := fs.ReadFile(headCfg, CodeownersPath)
 	if err != nil {
-		return Report{}, configErr("cannot read %s: %w", codeownersPath, err)
+		return Report{}, configErr("cannot read %s: %w", CodeownersPath, err)
 	}
-	headFrame, err := frameFrom(co, codeownersPath)
+	headFrame, err := frameFrom(co, CodeownersPath)
 	if err != nil {
 		return Report{}, err
 	}
 	if m := headFrame.MissingRequired(); len(m) > 0 {
-		return Report{}, configErr("%s frame is missing required entries: %s", codeownersPath, strings.Join(m, ", "))
+		return Report{}, configErr("%s frame is missing required entries: %s", CodeownersPath, strings.Join(m, ", "))
 	}
 
 	// Base frame: absent when there is no base or the file is new.
 	var baseFrame *Frame
 	if baseRef != "" {
-		data, ok, err := gitdiff.FileAt(top, baseRef, codeownersPath)
+		data, ok, err := gitdiff.FileAt(top, baseRef, CodeownersPath)
 		if err != nil {
 			return Report{}, err
 		}
 		if ok {
-			if baseFrame, err = frameFrom(data, codeownersPath+" at base"); err != nil {
+			if baseFrame, err = frameFrom(data, CodeownersPath+" at base"); err != nil {
 				return Report{}, err
 			}
 		}

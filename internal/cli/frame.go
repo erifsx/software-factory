@@ -139,7 +139,6 @@ var newGitHubClient = github.NewClient
 const (
 	checkName          = "factory/frame"
 	unsignedLabel      = "factory:frame-unsigned"
-	codeownersPath     = ".github/CODEOWNERS"
 	allowedSignersPath = ".factory/allowed_signers"
 	maxDescription     = 140   // keeps the check run title to one readable line
 	maxSummary         = 60000 // under GitHub's 65535-character check run summary limit
@@ -203,7 +202,7 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	}
 	pr.Number = n
 	pf := prFrame{pr: pr}
-	co, ok, err := readRegular(c, repo, pr.BaseSHA, codeownersPath)
+	co, ok, err := readRegular(c, repo, pr.BaseSHA, frame.CodeownersPath)
 	if errors.Is(err, errNotRegular) {
 		return pf, fmt.Errorf("%w: %v", errBaseCodeowners, err)
 	}
@@ -211,7 +210,7 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 		return pf, err
 	}
 	if !ok {
-		return pf, fmt.Errorf("%w: %s not found at %s", errBaseCodeowners, codeownersPath, pr.BaseSHA)
+		return pf, fmt.Errorf("%w: %s not found at %s", errBaseCodeowners, frame.CodeownersPath, pr.BaseSHA)
 	}
 	base, err := frame.ParseFrame(co)
 	if err != nil {
@@ -226,7 +225,7 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	}
 	paths := touchedPaths(changes)
 	var head *frame.Frame
-	if b, ok, err := c.FileAt(repo, pr.HeadSHA, codeownersPath); err != nil {
+	if b, ok, err := c.FileAt(repo, pr.HeadSHA, frame.CodeownersPath); err != nil {
 		return pf, err
 	} else if ok {
 		head, _ = frame.ParseFrame(b) // informational only; nil if unparseable

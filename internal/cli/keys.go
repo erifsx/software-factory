@@ -86,8 +86,8 @@ func AddKey(repoDir, login, keyLine string) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(repoDir, ".factory")
-	path := filepath.Join(dir, "allowed_signers")
+	path := filepath.Join(repoDir, filepath.FromSlash(allowedSignersPath))
+	dir := filepath.Dir(path)
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err

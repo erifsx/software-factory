@@ -32,18 +32,18 @@ func isZeroSHA(s string) bool { return s != "" && strings.Trim(s, "0") == "" }
 // CODEOWNERS at ref. When it is missing or invalid there, every touched path
 // under a fallback prefix counts, and warn is set.
 func framePathsAt(c github.Client, repo, ref string, touched []string) (paths []string, warn string, err error) {
-	co, ok, err := readRegular(c, repo, ref, codeownersPath)
+	co, ok, err := readRegular(c, repo, ref, frame.CodeownersPath)
 	var fr *frame.Frame
 	switch {
 	case errors.Is(err, errNotRegular):
-		warn = fmt.Sprintf("%s at %s is not a regular file", codeownersPath, ref)
+		warn = fmt.Sprintf("%s at %s is not a regular file", frame.CodeownersPath, ref)
 	case err != nil:
 		return nil, "", err
 	case !ok:
-		warn = fmt.Sprintf("%s not found at %s", codeownersPath, ref)
+		warn = fmt.Sprintf("%s not found at %s", frame.CodeownersPath, ref)
 	default:
 		if fr, err = frame.ParseFrame(co); err != nil {
-			fr, warn = nil, fmt.Sprintf("%s at %s is invalid: %v", codeownersPath, ref, err)
+			fr, warn = nil, fmt.Sprintf("%s at %s is invalid: %v", frame.CodeownersPath, ref, err)
 		}
 	}
 	for _, p := range touched {

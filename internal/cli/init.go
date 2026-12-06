@@ -14,8 +14,6 @@ import (
 	"github.com/erifsx/software-factory/internal/ratify"
 )
 
-const signersPath = ".factory/allowed_signers"
-
 // git runs git in dir and returns its trimmed stdout.
 func git(dir string, args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
@@ -57,12 +55,12 @@ func newInitCmd() *cobra.Command {
 			}
 			// Bootstrapped means allowed_signers is committed, not merely on disk:
 			// a failed bootstrap must stay retryable.
-			bootstrapped := inHead(root, signersPath)
+			bootstrapped := inHead(root, allowedSignersPath)
 			switch {
 			case !bootstrapped && !bootstrap:
-				return usageErr(cmd, fmt.Errorf("%s is not committed: run with --bootstrap to enroll your signing keys and create the bootstrap commit", signersPath))
+				return usageErr(cmd, fmt.Errorf("%s is not committed: run with --bootstrap to enroll your signing keys and create the bootstrap commit", allowedSignersPath))
 			case bootstrapped && bootstrap:
-				return usageErr(cmd, fmt.Errorf("already bootstrapped: %s is committed; enroll more keys with `factory keys add`", signersPath))
+				return usageErr(cmd, fmt.Errorf("already bootstrapped: %s is committed; enroll more keys with `factory keys add`", allowedSignersPath))
 			}
 
 			res, err := kit.Apply(root, kit.Options{Profile: profile, Owner: owner, Force: force})
@@ -122,7 +120,7 @@ func inHead(root, path string) bool {
 // run, so the bootstrap can be retried.
 func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitPaths []string) error {
 	out, errw := cmd.OutOrStdout(), cmd.ErrOrStderr()
-	signersFile := filepath.Join(root, filepath.FromSlash(signersPath))
+	signersFile := filepath.Join(root, filepath.FromSlash(allowedSignersPath))
 	before, rerr := os.ReadFile(signersFile)
 	existed := rerr == nil
 	if rerr != nil && !os.IsNotExist(rerr) {
@@ -149,7 +147,7 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 		if committed {
 			return
 		}
-		_, _ = git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--", signersPath)
+		_, _ = git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--", allowedSignersPath)
 		var cerr error
 		if existed {
 			cerr = os.WriteFile(signersFile, before, 0o644)
@@ -157,10 +155,10 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 			cerr = os.Remove(signersFile)
 		}
 		if cerr != nil {
-			fmt.Fprintf(errw, "could not restore %s: %v\n", signersPath, cerr)
+			fmt.Fprintf(errw, "could not restore %s: %v\n", allowedSignersPath, cerr)
 		}
 	}()
-	paths := append(append([]string(nil), kitPaths...), signersPath)
+	paths := append(append([]string(nil), kitPaths...), allowedSignersPath)
 	if _, err := git(root, append([]string{"add", "--"}, paths...)...); err != nil {
 		return fail(cmd, err)
 	}
@@ -170,7 +168,7 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 	commit := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
 		"commit", "-q", "-m", "factory: bootstrap frame", "--"}, paths...)
 	if _, err := git(root, commit...); err != nil {
-		return fail(cmd, fmt.Errorf("bootstrap commit failed (%s not kept; re-run with --bootstrap): %w", signersPath, err))
+		return fail(cmd, fmt.Errorf("bootstrap commit failed (%s not kept; re-run with --bootstrap): %w", allowedSignersPath, err))
 	}
 	committed = true
 	sha, err := git(root, "rev-parse", "--short", "HEAD")

@@ -27,11 +27,12 @@ import (
 var templates embed.FS
 
 const (
-	codeownersPath = ".github/CODEOWNERS"
-	makefilePath   = "Makefile"
-	settingsPath   = ".claude/settings.json"
-	beginMarker    = "# factory:frame-begin"
-	endMarker      = "# factory:frame-end"
+	makefilePath  = "Makefile"
+	settingsPath  = ".claude/settings.json"
+	gitignorePath = ".gitignore"
+	// runDirIgnore keeps headless-run scratch files (such as blocked.md) out
+	// of git; it lives outside .factory/, which is frame.
+	runDirIgnore = ".factory-run/"
 )
 
 // frameEntries are always in the frame block init writes.
@@ -113,7 +114,12 @@ func Apply(repoRoot string, opts Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	files = append(files, file{path: codeownersPath, content: codeowners, mode: 0o644})
+	files = append(files, file{path: frame.CodeownersPath, content: codeowners, mode: 0o644})
+	gitignore, err := mergeGitignore(repoRoot)
+	if err != nil {
+		return Result{}, err
+	}
+	files = append(files, file{path: gitignorePath, content: gitignore, mode: 0o644})
 	for i, f := range files {
 		if f.path == settingsPath {
 			if files[i].content, err = mergeSettings(repoRoot, f.content); err != nil {
@@ -125,7 +131,7 @@ func Apply(repoRoot string, opts Options) (Result, error) {
 	var res Result
 	for _, f := range files {
 		// Merged files are always rewritten when the merge changed them.
-		merged := f.path == codeownersPath || f.path == settingsPath
+		merged := f.path == frame.CodeownersPath || f.path == settingsPath || f.path == gitignorePath
 		status, err := put(repoRoot, f, opts.Force || merged)
 		if err != nil {
 			return res, fmt.Errorf("write %s: %w", f.path, err)
@@ -203,20 +209,20 @@ func render(opts Options) ([]file, error) {
 // block returns the frame block lines, markers included.
 func block(opts Options) []string {
 	lines := []string{
-		beginMarker,
+		frame.BeginMarker,
 		"# Guardrail frame: changes below need a `factory frame ratify` signature",
 		"# from an owner. If a check fails, fix the code, not the rule.",
 	}
 	for _, e := range append(append([]string(nil), frameEntries...), profileEntries[opts.Profile]...) {
 		lines = append(lines, e+" @"+opts.Owner)
 	}
-	return append(lines, endMarker)
+	return append(lines, frame.EndMarker)
 }
 
 // mergeCodeowners returns CODEOWNERS with the frame block replaced, or
 // appended when the file has no markers. Line endings follow the file's.
 func mergeCodeowners(repoRoot string, blk []string) ([]byte, error) {
-	old, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(codeownersPath)))
+	old, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(frame.CodeownersPath)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return []byte(strings.Join(blk, "\n") + "\n"), nil
 	}
@@ -232,14 +238,14 @@ func mergeCodeowners(repoRoot string, blk []string) ([]byte, error) {
 	begin, end := -1, -1
 	for i, l := range lines {
 		switch strings.TrimSpace(l) {
-		case beginMarker:
+		case frame.BeginMarker:
 			if begin >= 0 {
-				return nil, fmt.Errorf("%s has more than one %q marker", codeownersPath, beginMarker)
+				return nil, fmt.Errorf("%s has more than one %q marker", frame.CodeownersPath, frame.BeginMarker)
 			}
 			begin = i
-		case endMarker:
+		case frame.EndMarker:
 			if end >= 0 {
-				return nil, fmt.Errorf("%s has more than one %q marker", codeownersPath, endMarker)
+				return nil, fmt.Errorf("%s has more than one %q marker", frame.CodeownersPath, frame.EndMarker)
 			}
 			end = i
 		}
@@ -254,13 +260,40 @@ func mergeCodeowners(repoRoot string, blk []string) ([]byte, error) {
 		}
 		return []byte(text + strings.Join(blk, eol) + eol), nil
 	case begin < 0 || end < 0 || end < begin:
-		return nil, fmt.Errorf("%s has unbalanced frame markers; fix them by hand", codeownersPath)
+		return nil, fmt.Errorf("%s has unbalanced frame markers; fix them by hand", frame.CodeownersPath)
 	}
 	// lines[end] keeps its own "\r" (if any) after the last block line.
 	tail := lines[end][len(strings.TrimRight(lines[end], "\r")):]
 	merged := append(append([]string(nil), lines[:begin]...), strings.Join(blk, eol)+tail)
 	merged = append(merged, lines[end+1:]...)
 	return []byte(strings.Join(merged, "\n")), nil
+}
+
+// mergeGitignore returns .gitignore with a runDirIgnore line appended when no
+// line already ignores it (a new file when there is none). Line endings
+// follow the file's.
+func mergeGitignore(repoRoot string) ([]byte, error) {
+	old, err := os.ReadFile(filepath.Join(repoRoot, gitignorePath))
+	if errors.Is(err, fs.ErrNotExist) {
+		return []byte(runDirIgnore + "\n"), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	text := string(old)
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l == runDirIgnore || l == "/"+runDirIgnore {
+			return old, nil
+		}
+	}
+	eol := "\n"
+	if strings.Contains(text, "\r\n") {
+		eol = "\r\n"
+	}
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += eol
+	}
+	return []byte(text + runDirIgnore + eol), nil
 }
 
 // mergeSettings adds the kit's Claude Code hooks (kit, the template
