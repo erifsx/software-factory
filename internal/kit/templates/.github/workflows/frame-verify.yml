@@ -1,0 +1,26 @@
+# Re-verifies "factory/frame" when a ratify signature is posted as a PR
+# comment. issue_comment runs the default branch's copy of this workflow; it
+# never checks out PR code.
+name: frame-verify
+on:
+  issue_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+jobs:
+  verify:
+    if: github.event.issue.pull_request && contains(github.event.comment.body, 'factory:ratify')
+    runs-on: ubuntu-latest
+    env:
+      # FACTORY_ORG_TOKEN is only needed when CODEOWNERS frame entries name
+      # teams (@org/team): resolving team membership needs read:org.
+      GITHUB_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN || github.token }}
+    steps:
+      # TODO(1c): replace with pinned release download
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go install "${{ vars.FACTORY_MODULE || 'software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - run: factory frame verify --pr ${{ github.event.issue.number }} --repo ${{ github.repository }}

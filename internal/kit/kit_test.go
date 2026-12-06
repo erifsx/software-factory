@@ -1,0 +1,300 @@
+package kit
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"software-factory/internal/config"
+	"software-factory/internal/frame"
+)
+
+var kitFiles = []string{
+	"AGENTS.md",
+	"CLAUDE.md",
+	".factory/config.yaml",
+	".factory/banned-text.json",
+	".factory/json-pins.json",
+	".factory/env.tpl",
+	".github/CODEOWNERS",
+	".github/workflows/ci.yml",
+	".github/workflows/frame.yml",
+	".github/workflows/frame-verify.yml",
+	".github/workflows/frame-audit.yml",
+	".github/pull_request_template.md",
+	".github/ISSUE_TEMPLATE/factory-task.md",
+	".githooks/pre-commit",
+	".githooks/pre-push",
+	".claude/settings.json",
+	"docs/superpowers/specs/.gitkeep",
+	"docs/superpowers/plans/.gitkeep",
+	"docs/factory/break-glass.md",
+	"Makefile",
+}
+
+func read(t *testing.T, dir, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func write(t *testing.T, dir, name, content string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func apply(t *testing.T, dir string, opts Options) Result {
+	t.Helper()
+	res, err := Apply(dir, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func TestApplyFreshRepo(t *testing.T) {
+	dir := t.TempDir()
+	res := apply(t, dir, Options{Owner: "alice", Profile: "ts-web"})
+
+	got := slices.Sorted(slices.Values(res.Created))
+	want := slices.Sorted(slices.Values(kitFiles))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("created:\n got %v\nwant %v", got, want)
+	}
+	if len(res.Updated) != 0 || len(res.Skipped) != 0 {
+		t.Fatalf("updated %v skipped %v", res.Updated, res.Skipped)
+	}
+	for _, f := range kitFiles {
+		if s := read(t, dir, f); strings.Contains(s, "{{.") {
+			t.Errorf("%s has unrendered template text", f)
+		}
+	}
+
+	f, err := frame.ParseFrame([]byte(read(t, dir, ".github/CODEOWNERS")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := f.MissingRequired(); len(m) != 0 {
+		t.Fatalf("missing required: %v", m)
+	}
+	for _, p := range []string{".gitattributes", ".githooks/pre-push", "CLAUDE.md", "docs/factory/break-glass.md",
+		"package.json", "pnpm-lock.yaml", "tsconfig.json", "web/eslint.config.mjs", "vitest.config.ts",
+		"playwright.config.ts", ".npmrc"} {
+		if o := f.Owners(p); !reflect.DeepEqual(o, []frame.Owner{{Login: "alice"}}) {
+			t.Errorf("owners of %s: %v", p, o)
+		}
+	}
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCfg := config.Default()
+	wantCfg.Profile = "ts-web"
+	if len(cfg.Critical) == 0 {
+		cfg.Critical = nil // "critical_paths: []" decodes to an empty slice
+	}
+	if !reflect.DeepEqual(cfg, wantCfg) {
+		t.Fatalf("config:\n got %+v\nwant %+v", cfg, wantCfg)
+	}
+	banned, err := frame.LoadBanned([]byte(read(t, dir, ".factory/banned-text.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(banned, frame.DefaultBanned()) {
+		t.Fatalf("banned: %v", banned)
+	}
+	if pins, err := frame.LoadPins([]byte(read(t, dir, ".factory/json-pins.json"))); err != nil || len(pins) != 0 {
+		t.Fatalf("pins %v err %v", pins, err)
+	}
+	if s := read(t, dir, ".factory/env.tpl"); s != "# op://vault/item/field references, no values\n" {
+		t.Fatalf("env.tpl: %q", s)
+	}
+	if s := read(t, dir, "CLAUDE.md"); s != "@AGENTS.md\n" {
+		t.Fatalf("CLAUDE.md: %q", s)
+	}
+
+	var settings, wantSettings any
+	if err := json.Unmarshal([]byte(read(t, dir, ".claude/settings.json")), &settings); err != nil {
+		t.Fatal(err)
+	}
+	const hookJSON = `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write|MultiEdit","hooks":[{"type":"command","command":"factory frame check --worktree 1>&2 || exit 2"}]}],"Stop":[{"hooks":[{"type":"command","command":"factory frame check --worktree 1>&2 || exit 2"}]}]}}`
+	_ = json.Unmarshal([]byte(hookJSON), &wantSettings)
+	if !reflect.DeepEqual(settings, wantSettings) {
+		t.Fatalf("settings.json: %v", settings)
+	}
+
+	for _, h := range []string{".githooks/pre-commit", ".githooks/pre-push"} {
+		st, err := os.Stat(filepath.Join(dir, h))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o755 {
+			t.Errorf("%s mode %v", h, st.Mode())
+		}
+		if !strings.HasPrefix(read(t, dir, h), "#!/bin/sh\n") {
+			t.Errorf("%s lacks #!/bin/sh", h)
+		}
+	}
+	if s := read(t, dir, ".githooks/pre-commit"); !strings.Contains(s, "exec factory frame check --staged\n") {
+		t.Errorf("pre-commit: %q", s)
+	}
+
+	agents := read(t, dir, "AGENTS.md")
+	last := -1
+	for _, h := range []string{"## Purpose", "## Commands", "## Layout", "## Rules", "## The frame",
+		"## Running under the factory", "## Specs and plans"} {
+		i := strings.Index(agents, "\n"+h+"\n")
+		if i <= last {
+			t.Errorf("AGENTS.md section %q missing or out of order", h)
+		}
+		last = i
+	}
+	for _, s := range []string{"FACTORY_RUN=1", ".factory/run/blocked.md", "fix the code, not the rule", "ts-web"} {
+		if !strings.Contains(agents, s) {
+			t.Errorf("AGENTS.md lacks %q", s)
+		}
+	}
+
+	// pull_request_target workflows must never check out (and run) PR code.
+	for _, w := range []string{"frame.yml", "frame-verify.yml", "frame-audit.yml"} {
+		s := read(t, dir, ".github/workflows/"+w)
+		if strings.Contains(s, "actions/checkout") {
+			t.Errorf("%s checks out the repo", w)
+		}
+	}
+	for _, w := range []string{"ci.yml", "frame.yml", "frame-verify.yml", "frame-audit.yml"} {
+		s := read(t, dir, ".github/workflows/"+w)
+		if !strings.Contains(s, "\npermissions:\n") || !strings.Contains(s, "# TODO(1c): replace with pinned release download") {
+			t.Errorf("%s lacks permissions or the install step", w)
+		}
+	}
+}
+
+func TestApplyNoProfile(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice"})
+	f, err := frame.ParseFrame([]byte(read(t, dir, ".github/CODEOWNERS")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Contains("package.json") {
+		t.Fatal("profile entries written without a profile")
+	}
+}
+
+func TestApplyRejectsBadOptions(t *testing.T) {
+	for _, o := range []Options{
+		{Owner: ""},
+		{Owner: "bad\n/x @evil"},
+		{Owner: "alice", Profile: "rails"},
+	} {
+		dir := t.TempDir()
+		if _, err := Apply(dir, o); err == nil {
+			t.Errorf("Apply(%+v) succeeded", o)
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+			t.Errorf("Apply(%+v) wrote files", o)
+		}
+	}
+}
+
+func TestApplyIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice", Profile: "ts-web"})
+	for _, force := range []bool{false, true} {
+		res := apply(t, dir, Options{Owner: "alice", Profile: "ts-web", Force: force})
+		if len(res.Created) != 0 || len(res.Updated) != 0 {
+			t.Fatalf("force=%v: created %v updated %v", force, res.Created, res.Updated)
+		}
+		if len(res.Skipped) != len(kitFiles) {
+			t.Fatalf("force=%v: skipped %v", force, res.Skipped)
+		}
+	}
+}
+
+func TestCodeownersMerge(t *testing.T) {
+	t.Run("append", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, ".github/CODEOWNERS", "* @team")
+		res := apply(t, dir, Options{Owner: "alice"})
+		if !slices.Contains(res.Updated, ".github/CODEOWNERS") {
+			t.Fatalf("updated: %v", res.Updated)
+		}
+		s := read(t, dir, ".github/CODEOWNERS")
+		if !strings.HasPrefix(s, "* @team\n") || strings.Count(s, "# factory:frame-begin") != 1 {
+			t.Fatalf("CODEOWNERS:\n%s", s)
+		}
+		f, err := frame.ParseFrame([]byte(s))
+		if err != nil || len(f.MissingRequired()) != 0 {
+			t.Fatalf("frame %v err %v", f, err)
+		}
+	})
+	t.Run("replace", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, ".github/CODEOWNERS", "* @team\r\n# factory:frame-begin\r\n/old @bob\r\n# factory:frame-end\r\n/docs/ @writers\r\n")
+		res := apply(t, dir, Options{Owner: "alice"})
+		if !slices.Contains(res.Updated, ".github/CODEOWNERS") {
+			t.Fatalf("updated: %v", res.Updated)
+		}
+		s := read(t, dir, ".github/CODEOWNERS")
+		if strings.Count(s, "# factory:frame-begin") != 1 || strings.Contains(s, "/old") ||
+			!strings.HasPrefix(s, "* @team\r\n# factory:frame-begin\r\n") || !strings.HasSuffix(s, "# factory:frame-end\r\n/docs/ @writers\r\n") {
+			t.Fatalf("CODEOWNERS:\n%q", s)
+		}
+		f, err := frame.ParseFrame([]byte(s))
+		if err != nil || len(f.MissingRequired()) != 0 {
+			t.Fatalf("frame %v err %v", f, err)
+		}
+		if res := apply(t, dir, Options{Owner: "alice"}); !slices.Contains(res.Skipped, ".github/CODEOWNERS") {
+			t.Fatalf("second merge not skipped: %+v", res)
+		}
+	})
+	t.Run("malformed", func(t *testing.T) {
+		for _, c := range []string{
+			"# factory:frame-begin\n/x @a\n",
+			"# factory:frame-end\n# factory:frame-begin\n",
+			"# factory:frame-begin\n# factory:frame-end\n# factory:frame-begin\n# factory:frame-end\n",
+		} {
+			dir := t.TempDir()
+			write(t, dir, ".github/CODEOWNERS", c)
+			if _, err := Apply(dir, Options{Owner: "alice"}); err == nil {
+				t.Errorf("no error for %q", c)
+			}
+			if got := read(t, dir, ".github/CODEOWNERS"); got != c {
+				t.Errorf("malformed CODEOWNERS rewritten: %q", got)
+			}
+		}
+	})
+}
+
+func TestNoOverwriteWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "AGENTS.md", "mine\n")
+	write(t, dir, "Makefile", "verify:\n\tgo test ./...\n")
+	res := apply(t, dir, Options{Owner: "alice"})
+	if !slices.Contains(res.Skipped, "AGENTS.md") || read(t, dir, "AGENTS.md") != "mine\n" {
+		t.Fatalf("AGENTS.md not skipped: %+v", res)
+	}
+	res = apply(t, dir, Options{Owner: "alice", Force: true})
+	if !reflect.DeepEqual(res.Updated, []string{"AGENTS.md"}) || read(t, dir, "AGENTS.md") == "mine\n" {
+		t.Fatalf("AGENTS.md not updated with Force: %+v", res)
+	}
+	// The Makefile belongs to the profile: it is only written when absent.
+	if read(t, dir, "Makefile") != "verify:\n\tgo test ./...\n" {
+		t.Fatal("Makefile overwritten")
+	}
+}

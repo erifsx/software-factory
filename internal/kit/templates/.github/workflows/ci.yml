@@ -1,0 +1,29 @@
+name: ci
+on:
+  pull_request:
+  push:
+    # Post-merge runs on the default branch. Adjust if yours is named differently.
+    # (A job-level `if` would leave skipped "ci" checks on PR commits instead.)
+    branches: [main, master]
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: make verify
+      # TODO(1c): replace with pinned release download
+      - if: github.event_name == 'pull_request'
+        uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - if: github.event_name == 'pull_request'
+        run: go install "${{ vars.FACTORY_MODULE || 'software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      # Read-only tripwire: frame changes warn here; factory/frame enforces signatures.
+      - if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: factory frame check --range "origin/${BASE_REF}...HEAD"
