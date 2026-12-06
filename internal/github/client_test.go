@@ -297,6 +297,19 @@ func TestBranchProtected(t *testing.T) {
 	}
 }
 
+func TestDefaultBranch(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"default_branch":"trunk"}`)
+	})
+	if b, err := c.DefaultBranch("acme/widgets"); err != nil || b != "trunk" {
+		t.Fatalf("got %q, %v", b, err)
+	}
+}
+
 func TestPRsForCommitKeepsMerged(t *testing.T) {
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/repos/acme/widgets/commits/abc/pulls" {

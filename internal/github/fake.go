@@ -31,6 +31,7 @@ type Fake struct {
 	Teams      map[string][]string
 	Commits    map[string][]string // compare key -> commit SHAs
 	CommitPRs  map[string][]PR     // repo@sha -> merged PRs containing it
+	DefaultBr  map[string]string   // repo -> default branch; "main" if unset
 	Protected  map[string]bool     // repo@branch -> requires status checks
 	CheckRuns  []CheckRunCall
 	Issues     []IssueCall
@@ -54,6 +55,7 @@ func NewFake() *Fake {
 		Commits:    map[string][]string{},
 		CommitPRs:  map[string][]PR{},
 		Protected:  map[string]bool{},
+		DefaultBr:  map[string]string{},
 		Err:        map[string]error{},
 	}
 }
@@ -236,4 +238,14 @@ func (f *Fake) BranchProtected(repo, branch string) (bool, error) {
 		return false, err
 	}
 	return f.Protected[repo+"@"+branch], nil
+}
+
+func (f *Fake) DefaultBranch(repo string) (string, error) {
+	if err := f.call("DefaultBranch"); err != nil {
+		return "", err
+	}
+	if b := f.DefaultBr[repo]; b != "" {
+		return b, nil
+	}
+	return "main", nil
 }

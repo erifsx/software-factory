@@ -26,11 +26,14 @@ func auditFake(t *testing.T, paths ...string) *github.Fake {
 		changes = append(changes, gitdiff.Change{Path: p, Status: 'M'})
 	}
 	f.AddRange(tRepo, aBefore, aAfter, []string{aCommit}, changes...)
+	// The PR landed as its head: the same frame bytes at the pushed commit.
+	f.SetFile(tRepo, aAfter, ".factory/rules.json", `{"v":2}`)
 	return f
 }
 
 func auditRun(t *testing.T, f *github.Fake) (int, string) {
 	t.Helper()
+	t.Setenv("GITHUB_REF_NAME", "")
 	useFake(t, f)
 	code, out, errOut := runFactory(t, "frame", "audit", "--before", aBefore, "--after", aAfter, "--repo", tRepo)
 	return code, out + errOut
@@ -78,7 +81,7 @@ func TestAuditRatifiedPR(t *testing.T) {
 	f.SetFile(tRepo, tBase, ".factory/allowed_signers", signerLine(t, "alice", k.alice))
 	f.AddCommitPRs(tRepo, aCommit, mergedPR())
 	postSigned(t, f, k.alice, "alice")
-	if code, out := auditRun(t, f); code != 0 || len(f.Issues) != 0 {
+	if code, out := auditRun(t, f); code != 0 || len(f.Issues) != 0 || !strings.Contains(out, "frame changes are ratified") {
 		t.Fatalf("exit %d issues %+v: %s", code, f.Issues, out)
 	}
 }
@@ -90,6 +93,9 @@ func TestAuditUnratifiedPR(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	is := oneIssue(t, f)
+	if !strings.HasSuffix(is.Title, " (PR #7)") || !strings.Contains(is.Body, "`main`") {
+		t.Errorf("title %q body:\n%s", is.Title, is.Body)
+	}
 	for _, want := range []string{"#7", "/pull/7", "`.factory/rules.json`", "/commit/" + aAfter, "break-glass.md"} {
 		if !strings.Contains(is.Body, want) {
 			t.Errorf("body lacks %q:\n%s", want, is.Body)
@@ -104,6 +110,7 @@ func TestAuditSignersChanged(t *testing.T) {
 	f := auditFake(t, ".factory/allowed_signers")
 	f.AddPR(tRepo, mergedPR(), gitdiff.Change{Path: ".factory/allowed_signers", Status: 'M'})
 	f.SetFile(tRepo, tHead, ".factory/allowed_signers", "mallory ssh-ed25519 AAAA\n")
+	f.SetFile(tRepo, aAfter, ".factory/allowed_signers", "mallory ssh-ed25519 AAAA\n")
 	f.AddCommitPRs(tRepo, aCommit, mergedPR())
 	if code, out := auditRun(t, f); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
@@ -175,7 +182,7 @@ func TestAuditRenameSourceCounts(t *testing.T) {
 }
 
 func TestAuditInternalErrorExits3WithoutIssue(t *testing.T) {
-	for _, method := range []string{"PRsForCommit", "CompareCommits", "Comments", "OpenIssue"} {
+	for _, method := range []string{"PRsForCommit", "CompareCommits", "OpenIssue", "DefaultBranch"} {
 		f := auditFake(t, ".factory/rules.json")
 		f.AddCommitPRs(tRepo, aCommit, mergedPR())
 		f.Err[method] = errors.New("boom")
@@ -183,5 +190,91 @@ func TestAuditInternalErrorExits3WithoutIssue(t *testing.T) {
 		if code != 3 || len(f.Issues) != 0 || !strings.Contains(out, "boom") {
 			t.Errorf("%s: exit %d issues %+v: %s", method, code, f.Issues, out)
 		}
+	}
+}
+
+func TestAuditLaterDirectCommitToCoveredPath(t *testing.T) {
+	k := genKeys(t)
+	f := auditFake(t, ".factory/rules.json")
+	f.SetFile(tRepo, tBase, ".factory/allowed_signers", signerLine(t, "alice", k.alice))
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	postSigned(t, f, k.alice, "alice")
+	f.SetFile(tRepo, aAfter, ".factory/rules.json", `{"v":3}`) // differs from the PR head
+	if code, out := auditRun(t, f); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if is := oneIssue(t, f); !strings.Contains(is.Body, "`.factory/rules.json`") {
+		t.Fatalf("body:\n%s", is.Body)
+	}
+}
+
+func TestAuditRatifiedPRLandedAsHeadCovers(t *testing.T) {
+	k := genKeys(t)
+	f := auditFake(t, ".factory/rules.json")
+	f.SetFile(tRepo, tBase, ".factory/allowed_signers", signerLine(t, "alice", k.alice))
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	postSigned(t, f, k.alice, "alice")
+	if code, out := auditRun(t, f); code != 0 || len(f.Issues) != 0 {
+		t.Fatalf("exit %d issues %+v: %s", code, f.Issues, out)
+	}
+}
+
+func TestAuditPROnOtherBranchDoesNotCover(t *testing.T) {
+	k := genKeys(t)
+	f := auditFake(t, ".factory/rules.json")
+	f.SetFile(tRepo, tBase, ".factory/allowed_signers", signerLine(t, "alice", k.alice))
+	pr := mergedPR()
+	pr.BaseRef = "other"
+	f.AddPR(tRepo, pr, gitdiff.Change{Path: ".factory/rules.json", Status: 'M'})
+	f.AddCommitPRs(tRepo, aCommit, pr)
+	postSigned(t, f, k.alice, "alice")
+	if code, out := auditRun(t, f); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if is := oneIssue(t, f); !strings.Contains(is.Body, "rules.json") || !strings.Contains(is.Body, "pushed directly") {
+		t.Fatalf("body:\n%s", is.Body)
+	}
+}
+
+func TestAuditBranchFlag(t *testing.T) {
+	f := auditFake(t, "Makefile")
+	pr := mergedPR()
+	pr.BaseRef = "release"
+	f.AddCommitPRs(tRepo, aCommit, pr)
+	useFake(t, f)
+	code, out, _ := runFactory(t, "frame", "audit", "--before", aBefore, "--after", aAfter, "--repo", tRepo, "--branch", "release")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	// The PR is for "release", so it is evaluated (unsigned) and Makefile, which
+	// its payload lacks, is reported as a direct push.
+	if len(f.Issues) != 2 || !strings.Contains(f.Issues[1].Body, "`release`") || !strings.Contains(f.Issues[1].Body, "Makefile") {
+		t.Fatalf("issues %+v", f.Issues)
+	}
+}
+
+func TestAuditPREvaluationErrorIsReportedNotFatal(t *testing.T) {
+	f := auditFake(t, ".factory/rules.json")
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	f.Err["Comments"] = errors.New("boom")
+	code, out := auditRun(t, f)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	is := oneIssue(t, f)
+	if !strings.Contains(is.Body, "could not evaluate PR #7") || !strings.Contains(is.Body, "boom") || !strings.Contains(is.Body, "rules.json") {
+		t.Fatalf("body:\n%s", is.Body)
+	}
+}
+
+func TestAuditPRMissingBaseCodeownersIsReported(t *testing.T) {
+	f := auditFake(t, ".factory/rules.json")
+	delete(f.Contents, tRepo+"@"+tBase+":.github/CODEOWNERS")
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	if code, out := auditRun(t, f); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if is := oneIssue(t, f); !strings.Contains(is.Body, "could not evaluate PR #7") {
+		t.Fatalf("body:\n%s", is.Body)
 	}
 }

@@ -43,6 +43,8 @@ type Client interface {
 	// PRsForCommit lists the merged PRs that contain commit sha. The PRs carry
 	// Number, BaseRef, BaseSHA, HeadSHA and Merged only; use PR for the rest.
 	PRsForCommit(repo, sha string) ([]PR, error)
+	// DefaultBranch returns the repository's default branch name.
+	DefaultBranch(repo string) (string, error)
 	// BranchProtected reports whether branch requires status checks, through
 	// a ruleset or classic branch protection. A 404 means not protected.
 	BranchProtected(repo, branch string) (bool, error)
@@ -531,10 +533,9 @@ func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
 		return false, err
 	}
 	b := url.PathEscape(branch)
-	var rules []struct {
+	rules, err := getAll[struct {
 		Type string `json:"type"`
-	}
-	err = c.api.Get(rp+"/rules/branches/"+b, &rules)
+	}](c.api, rp+"/rules/branches/"+b+"?per_page=100")
 	if err != nil && !isStatus(err, http.StatusNotFound) {
 		return false, err
 	}
@@ -554,4 +555,21 @@ func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
 		return false, err
 	}
 	return prot.RequiredStatusChecks != nil && string(*prot.RequiredStatusChecks) != "null", nil
+}
+
+func (c *restClient) DefaultBranch(repo string) (string, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := c.api.Get(rp, &r); err != nil {
+		return "", err
+	}
+	if r.DefaultBranch == "" {
+		return "", fmt.Errorf("repository %s: response lacks default_branch", repo)
+	}
+	return r.DefaultBranch, nil
 }

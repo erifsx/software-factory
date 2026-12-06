@@ -17,9 +17,10 @@ jobs:
       # Only needed when CODEOWNERS frame entries name teams (@org/team):
       # factory uses it solely to resolve team membership, which needs read:org.
       FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
+      FACTORY_AUDIT_BRANCH: ${{ github.ref_name }}
     steps:
       # TODO(1c): replace with pinned release download
       - uses: actions/setup-go@v5
         with: { go-version: stable }
       - run: go install "${{ vars.FACTORY_MODULE || 'software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
-      - run: factory frame audit --before ${{ github.event.before }} --after ${{ github.event.after }} --repo ${{ github.repository }}
+      - run: factory frame audit --before ${{ github.event.before }} --after ${{ github.event.after }} --repo ${{ github.repository }} --branch "$FACTORY_AUDIT_BRANCH"

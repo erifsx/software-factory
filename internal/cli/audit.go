@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -11,13 +12,13 @@ import (
 	"software-factory/internal/frame"
 	"software-factory/internal/gitdiff"
 	"software-factory/internal/github"
+	"software-factory/internal/ratify"
 )
 
 const (
 	auditLabel     = "factory:frame-audit"
 	breakGlassDoc  = "docs/factory/break-glass.md"
 	signersPrefix  = "[signers] "
-	zeroSHA        = "0000000000000000000000000000000000000000"
 	shortSHALength = 7
 )
 
@@ -97,8 +98,11 @@ func pathList(paths []string) string {
 }
 
 // openAuditIssue reports unsigned frame paths. pr is 0 for a direct push.
-func openAuditIssue(c github.Client, repo, after string, pr int, paths []string) error {
+func openAuditIssue(c github.Client, repo, branch, after string, pr int, paths, notes []string) error {
 	title := "Unsigned frame change landed: " + shortSHA(after)
+	if pr != 0 {
+		title += fmt.Sprintf(" (PR #%d)", pr)
+	}
 	for _, p := range paths {
 		if p == allowedSignersPath {
 			title = signersPrefix + title
@@ -106,7 +110,7 @@ func openAuditIssue(c github.Client, repo, after string, pr int, paths []string)
 		}
 	}
 	var b strings.Builder
-	b.WriteString("A change to the guardrail frame landed on the default branch without a valid owner signature.\n\n")
+	b.WriteString("A change to the guardrail frame landed on `" + branch + "` without a valid owner signature.\n\n")
 	if pr == 0 {
 		b.WriteString("It was pushed directly (no pull request).\n\n")
 	} else {
@@ -114,13 +118,16 @@ func openAuditIssue(c github.Client, repo, after string, pr int, paths []string)
 	}
 	b.WriteString("Frame paths without a valid signature:\n\n")
 	b.WriteString(pathList(paths))
+	for _, n := range notes {
+		fmt.Fprintf(&b, "\n%s\n", n)
+	}
 	fmt.Fprintf(&b, "\nCommit: https://github.com/%s/commit/%s\n", repo, after)
 	fmt.Fprintf(&b, "Break-glass procedure: https://github.com/%s/blob/%s/%s\n", repo, after, breakGlassDoc)
 	return c.OpenIssue(repo, title, b.String(), auditLabel)
 }
 
 func newFrameAuditCmd() *cobra.Command {
-	var repoFlag, before, after string
+	var repoFlag, before, after, branch string
 	c := &cobra.Command{
 		Use:   "audit --before <sha> --after <sha>",
 		Short: "Open an issue if a frame change landed without a valid signature (CI, post-merge)",
@@ -151,7 +158,12 @@ func newFrameAuditCmd() *cobra.Command {
 			if err != nil {
 				return fail(cmd, err)
 			}
-			n, err := runAudit(cmd, client, repo, before, after)
+			if branch == "" {
+				if branch, err = client.DefaultBranch(repo); err != nil {
+					return fail(cmd, err)
+				}
+			}
+			n, err := runAudit(cmd, client, repo, branch, before, after)
 			if err != nil {
 				return fail(cmd, err)
 			}
@@ -164,12 +176,13 @@ func newFrameAuditCmd() *cobra.Command {
 	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	c.Flags().StringVar(&before, "before", "", "commit before the push (github.event.before)")
 	c.Flags().StringVar(&after, "after", "", "commit after the push (github.event.after)")
+	c.Flags().StringVar(&branch, "branch", os.Getenv("GITHUB_REF_NAME"), "branch that was pushed (default: $GITHUB_REF_NAME, else the repo's default branch)")
 	c.Flags().StringVar(&repoFlag, "repo", "", "repository as owner/name (default: $GITHUB_REPOSITORY or the origin remote)")
 	return c
 }
 
 // runAudit returns the number of issues opened.
-func runAudit(cmd *cobra.Command, c github.Client, repo, before, after string) (int, error) {
+func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after string) (int, error) {
 	changes, err := c.Compare(repo, before, after)
 	if err != nil {
 		return 0, err
@@ -208,25 +221,38 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, before, after string) (
 	// Evaluate everything before opening any issue, so an internal error
 	// opens none.
 	type report struct {
-		pr    int
-		paths []string
+		pr           int
+		paths, notes []string
 	}
 	var reports []report
+	var notes []string
 	covered := map[string]bool{}
 	for _, p := range prs {
-		pf, err := buildPayload(c, repo, p.Number)
-		if err != nil {
-			return 0, fmt.Errorf("PR #%d: %w", p.Number, err)
+		if p.BaseRef != branch {
+			continue // merged into another branch: covers nothing here
 		}
-		st, err := evaluatePR(c, repo, p.Number, pf)
+		pf, st, err := evaluateMerged(c, repo, p.Number)
 		if err != nil {
-			return 0, fmt.Errorf("PR #%d: %w", p.Number, err)
+			notes = append(notes, fmt.Sprintf("could not evaluate PR #%d: %v", p.Number, err))
+			continue
 		}
+		// A PR covers a path only if the path landed exactly as the PR's head has it.
 		for _, f := range pf.payload.Files {
-			covered[f.Path] = true
+			landed, _, err := c.Entry(repo, after, f.Path)
+			if err != nil {
+				return 0, err
+			}
+			head, _, err := c.Entry(repo, pf.pr.HeadSHA, f.Path)
+			if err != nil {
+				notes = append(notes, fmt.Sprintf("could not evaluate PR #%d: %v", p.Number, err))
+				continue
+			}
+			if landed == head {
+				covered[f.Path] = true
+			}
 		}
 		if !st.Ratified {
-			reports = append(reports, report{p.Number, st.Unsigned})
+			reports = append(reports, report{pr: p.Number, paths: st.Unsigned})
 		}
 	}
 	var uncovered []string
@@ -236,10 +262,10 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, before, after string) (
 		}
 	}
 	if len(uncovered) > 0 {
-		reports = append(reports, report{0, uncovered})
+		reports = append(reports, report{paths: uncovered, notes: notes})
 	}
 	for _, r := range reports {
-		if err := openAuditIssue(c, repo, after, r.pr, r.paths); err != nil {
+		if err := openAuditIssue(c, repo, branch, after, r.pr, r.paths, r.notes); err != nil {
 			return 0, fmt.Errorf("opening the audit issue: %w", err)
 		}
 	}
@@ -247,4 +273,15 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, before, after string) (
 		fmt.Fprintln(cmd.OutOrStdout(), "frame changes are ratified")
 	}
 	return len(reports), nil
+}
+
+// evaluateMerged builds and evaluates merged PR n; any error here is
+// specific to that PR.
+func evaluateMerged(c github.Client, repo string, n int) (prFrame, ratify.Status, error) {
+	pf, err := buildPayload(c, repo, n)
+	if err != nil {
+		return pf, ratify.Status{}, err
+	}
+	st, err := evaluatePR(c, repo, n, pf)
+	return pf, st, err
 }
