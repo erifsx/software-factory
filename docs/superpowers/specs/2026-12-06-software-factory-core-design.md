@@ -310,6 +310,13 @@ any phase ──► factory:blocked (comment explains why + what's needed)
   - empty bypass list
 
   This sits on top of normal human review. A signature never replaces the human approval.
+- **`factory/frame` is a check run, not a commit status** (decided during implementation, 2026-12-06).
+  - Anyone holding a PAT can post a commit status, so the gate is a check run created through the Checks API, which only GitHub Apps (such as the Actions `GITHUB_TOKEN`) can call.
+  - The ruleset pins both required checks to the GitHub Actions app.
+  - **Remaining risk:** a workflow file added on the PR branch could create a check with the same name. Mitigations:
+    - automation tokens, including the daemon's PAT, get **no Workflows permission**
+    - on Team or Enterprise, a push ruleset restricts `.github/workflows/**`
+    - the post-merge audit catches anything that lands
 - **What agents can never do:**
   - write to `allowed_signers` without ratification
   - reach a signer: the daemon never holds signer access, and agents run in containers that have no signer sockets and no GitHub credentials (§5.6)
