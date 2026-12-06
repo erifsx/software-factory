@@ -45,7 +45,7 @@ func usageErr(cmd *cobra.Command, err error) error {
 
 func newFrameCmd() *cobra.Command {
 	c := &cobra.Command{Use: "frame", Short: "Guardrail frame commands"}
-	c.AddCommand(newFrameCheckCmd(), newFrameRatifyCmd(), newFrameVerifyCmd())
+	c.AddCommand(newFrameCheckCmd(), newFrameRatifyCmd(), newFrameVerifyCmd(), newFrameAuditCmd())
 	return c
 }
 
@@ -508,21 +508,29 @@ func unsignedDescription(paths []string) string {
 	return s
 }
 
-// verdict evaluates pf against the base allowed_signers and the PR's comments.
-// The summary is the check run body; for failures it lists every unsigned path.
+// evaluatePR evaluates pf against the base allowed_signers and the PR's comments.
+func evaluatePR(c github.Client, repo string, n int, pf prFrame) (ratify.Status, error) {
+	if len(pf.payload.Files) == 0 {
+		return ratify.Status{Ratified: true}, nil
+	}
+	allowed, _, err := readRegular(c, repo, pf.pr.BaseSHA, allowedSignersPath) // missing: nobody is enrolled
+	if err != nil {
+		return ratify.Status{}, err
+	}
+	bodies, err := c.Comments(repo, n)
+	if err != nil {
+		return ratify.Status{}, err
+	}
+	return ratify.Evaluate(pf.base, pf.payload, ratify.ParseComments(bodies), allowed, teamResolver{c})
+}
+
+// verdict turns evaluatePR into a check run conclusion. The summary is the
+// check run body; for failures it lists every unsigned path.
 func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, err error) {
 	if len(pf.payload.Files) == 0 {
 		return "success", "no frame changes", "This pull request changes no frame files.", nil
 	}
-	allowed, _, err := readRegular(c, repo, pf.pr.BaseSHA, allowedSignersPath) // missing: nobody is enrolled
-	if err != nil {
-		return "", "", "", err
-	}
-	bodies, err := c.Comments(repo, n)
-	if err != nil {
-		return "", "", "", err
-	}
-	st, err := ratify.Evaluate(pf.base, pf.payload, ratify.ParseComments(bodies), allowed, teamResolver{c})
+	st, err := evaluatePR(c, repo, n, pf)
 	if err != nil {
 		return "", "", "", err
 	}

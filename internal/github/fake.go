@@ -29,6 +29,9 @@ type Fake struct {
 	PRComments map[string][]string
 	Labels     map[string][]string
 	Teams      map[string][]string
+	Commits    map[string][]string // compare key -> commit SHAs
+	CommitPRs  map[string][]PR     // repo@sha -> merged PRs containing it
+	Protected  map[string]bool     // repo@branch -> requires status checks
 	CheckRuns  []CheckRunCall
 	Issues     []IssueCall
 	Posted     []string // bodies posted through Comment
@@ -48,6 +51,9 @@ func NewFake() *Fake {
 		PRComments: map[string][]string{},
 		Labels:     map[string][]string{},
 		Teams:      map[string][]string{},
+		Commits:    map[string][]string{},
+		CommitPRs:  map[string][]PR{},
+		Protected:  map[string]bool{},
 		Err:        map[string]error{},
 	}
 }
@@ -63,6 +69,17 @@ func compareKey(repo, base, head string) string { return repo + "@" + base + "..
 func (f *Fake) AddPR(repo string, pr PR, changes ...gitdiff.Change) {
 	f.PRs[Key(repo, pr.Number)] = pr
 	f.Diffs[compareKey(repo, pr.BaseSHA, pr.HeadSHA)] = changes
+}
+
+// AddRange sets the commits and changed files between before and after.
+func (f *Fake) AddRange(repo, before, after string, commits []string, changes ...gitdiff.Change) {
+	f.Commits[compareKey(repo, before, after)] = commits
+	f.Diffs[compareKey(repo, before, after)] = changes
+}
+
+// AddCommitPRs sets the merged PRs PRsForCommit returns for sha.
+func (f *Fake) AddCommitPRs(repo, sha string, prs ...PR) {
+	f.CommitPRs[repo+"@"+sha] = prs
 }
 
 // SetFile sets the content of path at ref as a regular file.
@@ -194,4 +211,29 @@ func (f *Fake) TeamMembers(team string) ([]string, error) {
 		return nil, err
 	}
 	return slices.Clone(f.Teams[team]), nil
+}
+
+func (f *Fake) CompareCommits(repo, base, head string) ([]string, error) {
+	if err := f.call("CompareCommits"); err != nil {
+		return nil, err
+	}
+	c, ok := f.Commits[compareKey(repo, base, head)]
+	if !ok {
+		return nil, fmt.Errorf("no comparison %s", compareKey(repo, base, head))
+	}
+	return slices.Clone(c), nil
+}
+
+func (f *Fake) PRsForCommit(repo, sha string) ([]PR, error) {
+	if err := f.call("PRsForCommit"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.CommitPRs[repo+"@"+sha]), nil
+}
+
+func (f *Fake) BranchProtected(repo, branch string) (bool, error) {
+	if err := f.call("BranchProtected"); err != nil {
+		return false, err
+	}
+	return f.Protected[repo+"@"+branch], nil
 }

@@ -26,6 +26,9 @@ type PR struct {
 	BaseRef, BaseSHA, HeadSHA string
 	Private                   bool
 	ChangedFiles              int
+	// Merged is set by PRsForCommit, which returns only merged PRs; PR leaves
+	// it false.
+	Merged bool
 }
 
 // Client is the GitHub API surface used by the factory. Repos are "owner/name".
@@ -35,6 +38,14 @@ type Client interface {
 	// head (path, old path, status; no lines). It errors rather than return a
 	// possibly truncated list.
 	Compare(repo, base, head string) ([]gitdiff.Change, error)
+	// CompareCommits lists the SHAs of the commits in base..head, oldest first.
+	CompareCommits(repo, base, head string) ([]string, error)
+	// PRsForCommit lists the merged PRs that contain commit sha. The PRs carry
+	// Number, BaseRef, BaseSHA, HeadSHA and Merged only; use PR for the rest.
+	PRsForCommit(repo, sha string) ([]PR, error)
+	// BranchProtected reports whether branch requires status checks, through
+	// a ruleset or classic branch protection. A 404 means not protected.
+	BranchProtected(repo, branch string) (bool, error)
 	// Entry returns the git identity "<mode> <type> <oid>" of path at the
 	// commit ref; ok is false if no such entry exists.
 	Entry(repo, ref, path string) (id string, ok bool, err error)
@@ -449,4 +460,98 @@ func (c *restClient) TeamMembers(team string) ([]string, error) {
 		out[i] = m.Login
 	}
 	return out, nil
+}
+
+func (c *restClient) CompareCommits(repo, base, head string) ([]string, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	const perPage = 100
+	var out []string
+	for page := 1; page <= maxPages; page++ {
+		var cmp struct {
+			TotalCommits int `json:"total_commits"`
+			Commits      []struct {
+				SHA string `json:"sha"`
+			} `json:"commits"`
+		}
+		u := fmt.Sprintf("%s/compare/%s...%s?per_page=%d&page=%d", rp, url.PathEscape(base), url.PathEscape(head), perPage, page)
+		if err := c.api.Get(u, &cmp); err != nil {
+			return nil, err
+		}
+		for _, cm := range cmp.Commits {
+			if cm.SHA == "" {
+				return nil, fmt.Errorf("comparison %s...%s: commit entry without a sha", base, head)
+			}
+			out = append(out, cm.SHA)
+		}
+		if len(cmp.Commits) < perPage || len(out) >= cmp.TotalCommits {
+			if len(out) < cmp.TotalCommits {
+				return nil, fmt.Errorf("comparison %s...%s lists %d of %d commits", base, head, len(out), cmp.TotalCommits)
+			}
+			return out, nil
+		}
+	}
+	return nil, fmt.Errorf("comparison %s...%s: too many pages", base, head)
+}
+
+func (c *restClient) PRsForCommit(repo, sha string) ([]PR, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return nil, err
+	}
+	items, err := getAll[struct {
+		Number   int     `json:"number"`
+		MergedAt *string `json:"merged_at"`
+		Base     struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"base"`
+		Head struct {
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}](c.api, rp+"/commits/"+url.PathEscape(sha)+"/pulls?per_page=100")
+	if err != nil {
+		return nil, err
+	}
+	var out []PR
+	for _, it := range items {
+		if it.MergedAt == nil || *it.MergedAt == "" {
+			continue
+		}
+		out = append(out, PR{Number: it.Number, BaseRef: it.Base.Ref, BaseSHA: it.Base.SHA, HeadSHA: it.Head.SHA, Merged: true})
+	}
+	return out, nil
+}
+
+func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return false, err
+	}
+	b := url.PathEscape(branch)
+	var rules []struct {
+		Type string `json:"type"`
+	}
+	err = c.api.Get(rp+"/rules/branches/"+b, &rules)
+	if err != nil && !isStatus(err, http.StatusNotFound) {
+		return false, err
+	}
+	for _, r := range rules {
+		if r.Type == "required_status_checks" {
+			return true, nil
+		}
+	}
+	var prot struct {
+		RequiredStatusChecks *json.RawMessage `json:"required_status_checks"`
+	}
+	err = c.api.Get(rp+"/branches/"+b+"/protection", &prot)
+	if isStatus(err, http.StatusNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return prot.RequiredStatusChecks != nil && string(*prot.RequiredStatusChecks) != "null", nil
 }

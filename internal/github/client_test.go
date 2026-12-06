@@ -250,3 +250,87 @@ func TestOrgTokenOnlyForTeams(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func protectionServer(t *testing.T, rules, classic string, classicStatus int) *restClient {
+	return testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/widgets/rules/branches/main":
+			if rules == "" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, rules)
+		case "/repos/acme/widgets/branches/main/protection":
+			if classicStatus != 200 {
+				w.WriteHeader(classicStatus)
+				fmt.Fprint(w, `{"message":"x"}`)
+				return
+			}
+			fmt.Fprint(w, classic)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func TestBranchProtected(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rules, classic string
+		status         int
+		want, wantErr  bool
+	}{
+		"ruleset":        {rules: `[{"type":"pull_request"},{"type":"required_status_checks"}]`, status: 404, want: true},
+		"ruleset no rsc": {rules: `[{"type":"pull_request"}]`, status: 404},
+		"classic":        {classic: `{"required_status_checks":{"contexts":["factory/frame"]}}`, status: 200, want: true},
+		"classic no rsc": {classic: `{"required_pull_request_reviews":{}}`, status: 200},
+		"classic null":   {classic: `{"required_status_checks":null}`, status: 200},
+		"both 404":       {status: 404},
+		"classic 500":    {status: 500, wantErr: true},
+		"classic 403":    {status: 403, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := protectionServer(t, tc.rules, tc.classic, tc.status).BranchProtected("acme/widgets", "main")
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPRsForCommitKeepsMerged(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets/commits/abc/pulls" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `[{"number":1,"merged_at":null,"base":{"ref":"main","sha":"b"},"head":{"sha":"h"}},`+
+			`{"number":2,"merged_at":"2026-01-01T00:00:00Z","base":{"ref":"main","sha":"b2"},"head":{"sha":"h2"}}]`)
+	})
+	got, err := c.PRsForCommit("acme/widgets", "abc")
+	want := []PR{{Number: 2, BaseRef: "main", BaseSHA: "b2", HeadSHA: "h2", Merged: true}}
+	if err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestCompareCommitsPaginates(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets/compare/b...h" {
+			http.NotFound(w, r)
+			return
+		}
+		n := 100
+		if r.URL.Query().Get("page") == "2" {
+			n = 5
+		}
+		var items []string
+		for i := 0; i < n; i++ {
+			items = append(items, fmt.Sprintf(`{"sha":"p%s-%d"}`, r.URL.Query().Get("page"), i))
+		}
+		fmt.Fprintf(w, `{"total_commits":105,"commits":[%s]}`, strings.Join(items, ","))
+	})
+	got, err := c.CompareCommits("acme/widgets", "b", "h")
+	if err != nil || len(got) != 105 || got[0] != "p1-0" || got[104] != "p2-4" {
+		t.Fatalf("len %d err %v", len(got), err)
+	}
+}

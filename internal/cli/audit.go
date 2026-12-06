@@ -1,0 +1,250 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"software-factory/internal/frame"
+	"software-factory/internal/gitdiff"
+	"software-factory/internal/github"
+)
+
+const (
+	auditLabel     = "factory:frame-audit"
+	breakGlassDoc  = "docs/factory/break-glass.md"
+	signersPrefix  = "[signers] "
+	zeroSHA        = "0000000000000000000000000000000000000000"
+	shortSHALength = 7
+)
+
+// fallbackFramePrefixes are treated as frame when the CODEOWNERS at --before
+// cannot be used.
+var fallbackFramePrefixes = []string{".github/", ".factory/", ".claude/"}
+
+func isZeroSHA(s string) bool { return s != "" && strings.Trim(s, "0") == "" }
+
+// touchedPaths lists every path (including rename sources) changed in the range.
+func touchedPaths(changes []gitdiff.Change) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, ch := range changes {
+		for _, p := range gitdiff.Touched(ch) {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// framePathsAt returns the touched paths that are frame according to the
+// CODEOWNERS at ref. When it is missing or invalid there, every touched path
+// under a fallback prefix counts, and warn is set.
+func framePathsAt(c github.Client, repo, ref string, touched []string) (paths []string, warn string, err error) {
+	co, ok, err := readRegular(c, repo, ref, codeownersPath)
+	var fr *frame.Frame
+	switch {
+	case errors.Is(err, errNotRegular):
+		warn = fmt.Sprintf("%s at %s is not a regular file", codeownersPath, ref)
+	case err != nil:
+		return nil, "", err
+	case !ok:
+		warn = fmt.Sprintf("%s not found at %s", codeownersPath, ref)
+	default:
+		if fr, err = frame.ParseFrame(co); err != nil {
+			fr, warn = nil, fmt.Sprintf("%s at %s is invalid: %v", codeownersPath, ref, err)
+		}
+	}
+	for _, p := range touched {
+		if fr != nil {
+			if fr.Contains(p) {
+				paths = append(paths, p)
+			}
+			continue
+		}
+		for _, pre := range fallbackFramePrefixes {
+			if strings.HasPrefix(p, pre) {
+				paths = append(paths, p)
+				break
+			}
+		}
+	}
+	if warn != "" {
+		warn += "; treating every touched path under .github/, .factory/ and .claude/ as frame"
+	}
+	return paths, warn, nil
+}
+
+func shortSHA(s string) string {
+	if len(s) > shortSHALength {
+		return s[:shortSHALength]
+	}
+	return s
+}
+
+func pathList(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		fmt.Fprintf(&b, "- `%s`\n", display(p))
+	}
+	return b.String()
+}
+
+// openAuditIssue reports unsigned frame paths. pr is 0 for a direct push.
+func openAuditIssue(c github.Client, repo, after string, pr int, paths []string) error {
+	title := "Unsigned frame change landed: " + shortSHA(after)
+	for _, p := range paths {
+		if p == allowedSignersPath {
+			title = signersPrefix + title
+			break
+		}
+	}
+	var b strings.Builder
+	b.WriteString("A change to the guardrail frame landed on the default branch without a valid owner signature.\n\n")
+	if pr == 0 {
+		b.WriteString("It was pushed directly (no pull request).\n\n")
+	} else {
+		fmt.Fprintf(&b, "It landed through pull request #%d: https://github.com/%s/pull/%d\n\n", pr, repo, pr)
+	}
+	b.WriteString("Frame paths without a valid signature:\n\n")
+	b.WriteString(pathList(paths))
+	fmt.Fprintf(&b, "\nCommit: https://github.com/%s/commit/%s\n", repo, after)
+	fmt.Fprintf(&b, "Break-glass procedure: https://github.com/%s/blob/%s/%s\n", repo, after, breakGlassDoc)
+	return c.OpenIssue(repo, title, b.String(), auditLabel)
+}
+
+func newFrameAuditCmd() *cobra.Command {
+	var repoFlag, before, after string
+	c := &cobra.Command{
+		Use:   "audit --before <sha> --after <sha>",
+		Short: "Open an issue if a frame change landed without a valid signature (CI, post-merge)",
+		Long: "Check a pushed commit range for frame changes (frame as of --before) and open a\n" +
+			"factory:frame-audit issue for each one that is a direct push or whose merged pull\n" +
+			"request lacks a valid owner signature. Exits 0 after reporting; 3 on internal errors.",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return usageErr(cmd, fmt.Errorf("unexpected arguments: %v", args))
+			}
+			return nil
+		},
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if before == "" || after == "" {
+				return usageErr(cmd, errors.New("--before and --after are required"))
+			}
+			if isZeroSHA(before) {
+				fmt.Fprintln(cmd.OutOrStdout(), "no previous commit; skipping audit")
+				return nil
+			}
+			repo, err := resolveRepo(repoFlag)
+			if err != nil {
+				return usageErr(cmd, err)
+			}
+			client, err := newGitHubClient()
+			if err != nil {
+				return fail(cmd, err)
+			}
+			n, err := runAudit(cmd, client, repo, before, after)
+			if err != nil {
+				return fail(cmd, err)
+			}
+			if n > 0 {
+				fmt.Fprintf(cmd.OutOrStdout(), "opened %d audit issue(s)\n", n)
+			}
+			return nil
+		},
+	}
+	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
+	c.Flags().StringVar(&before, "before", "", "commit before the push (github.event.before)")
+	c.Flags().StringVar(&after, "after", "", "commit after the push (github.event.after)")
+	c.Flags().StringVar(&repoFlag, "repo", "", "repository as owner/name (default: $GITHUB_REPOSITORY or the origin remote)")
+	return c
+}
+
+// runAudit returns the number of issues opened.
+func runAudit(cmd *cobra.Command, c github.Client, repo, before, after string) (int, error) {
+	changes, err := c.Compare(repo, before, after)
+	if err != nil {
+		return 0, err
+	}
+	framePaths, warn, err := framePathsAt(c, repo, before, touchedPaths(changes))
+	if err != nil {
+		return 0, err
+	}
+	if warn != "" {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warn)
+	}
+	if len(framePaths) == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "no frame changes")
+		return 0, nil
+	}
+	commits, err := c.CompareCommits(repo, before, after)
+	if err != nil {
+		return 0, err
+	}
+	var prs []github.PR
+	seen := map[int]bool{}
+	for _, sha := range commits {
+		ps, err := c.PRsForCommit(repo, sha)
+		if err != nil {
+			return 0, err
+		}
+		for _, p := range ps {
+			if p.Merged && !seen[p.Number] {
+				seen[p.Number] = true
+				prs = append(prs, p)
+			}
+		}
+	}
+	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
+
+	// Evaluate everything before opening any issue, so an internal error
+	// opens none.
+	type report struct {
+		pr    int
+		paths []string
+	}
+	var reports []report
+	covered := map[string]bool{}
+	for _, p := range prs {
+		pf, err := buildPayload(c, repo, p.Number)
+		if err != nil {
+			return 0, fmt.Errorf("PR #%d: %w", p.Number, err)
+		}
+		st, err := evaluatePR(c, repo, p.Number, pf)
+		if err != nil {
+			return 0, fmt.Errorf("PR #%d: %w", p.Number, err)
+		}
+		for _, f := range pf.payload.Files {
+			covered[f.Path] = true
+		}
+		if !st.Ratified {
+			reports = append(reports, report{p.Number, st.Unsigned})
+		}
+	}
+	var uncovered []string
+	for _, p := range framePaths {
+		if !covered[p] {
+			uncovered = append(uncovered, p)
+		}
+	}
+	if len(uncovered) > 0 {
+		reports = append(reports, report{0, uncovered})
+	}
+	for _, r := range reports {
+		if err := openAuditIssue(c, repo, after, r.pr, r.paths); err != nil {
+			return 0, fmt.Errorf("opening the audit issue: %w", err)
+		}
+	}
+	if len(reports) == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "frame changes are ratified")
+	}
+	return len(reports), nil
+}
