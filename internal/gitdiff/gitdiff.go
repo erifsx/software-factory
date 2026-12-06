@@ -153,7 +153,7 @@ func Changes(repoDir string, mode Mode, rangeSpec string) ([]Change, error) {
 
 type rawEntry struct {
 	Change
-	dstMode, dstSHA string
+	dstMode string
 }
 
 // parseRaw parses `git diff --raw -z` output.
@@ -170,7 +170,7 @@ func parseRaw(out []byte) ([]rawEntry, error) {
 			return nil, fmt.Errorf("gitdiff: unexpected raw diff entry %q", fields[i-1])
 		}
 		st := meta[4]
-		e := rawEntry{dstMode: meta[1], dstSHA: meta[3]}
+		e := rawEntry{dstMode: meta[1]}
 		switch st[0] {
 		case 'A', 'M', 'D', 'T':
 			if i >= len(fields) {
@@ -199,52 +199,9 @@ func parseRaw(out []byte) ([]rawEntry, error) {
 	return entries, nil
 }
 
-// newSideIsBinary reports whether the new-side content has a NUL in its
-// first 8000 bytes (git's own heuristic), ignoring .gitattributes.
-func newSideIsBinary(repoDir string, e rawEntry) (bool, error) {
-	if e.dstMode == "160000" { // submodule: no content
-		return true, nil
-	}
-	var data []byte
-	if strings.Trim(e.dstSHA, "0") == "" {
-		full := filepath.Join(repoDir, filepath.FromSlash(e.Path))
-		fi, err := os.Lstat(full)
-		if err != nil {
-			return false, err
-		}
-		switch {
-		case fi.Mode()&os.ModeSymlink != 0:
-			t, err := os.Readlink(full)
-			if err != nil {
-				return false, err
-			}
-			data = []byte(t)
-		case fi.Mode().IsRegular():
-			data, err = os.ReadFile(full)
-			if err != nil {
-				return false, err
-			}
-		}
-	} else {
-		var err error
-		data, err = git(repoDir, "cat-file", "blob", e.dstSHA)
-		if err != nil {
-			return false, err
-		}
-	}
-	if len(data) > 8000 {
-		data = data[:8000]
-	}
-	return bytes.IndexByte(data, 0) >= 0, nil
-}
-
 func addedLines(repoDir string, sel []string, e rawEntry) ([]Line, error) {
 	c := &e.Change
-	bin, err := newSideIsBinary(repoDir, e)
-	if err != nil {
-		return nil, err
-	}
-	if bin {
+	if e.dstMode == "160000" { // submodule: no content to report
 		return nil, nil
 	}
 	// --text defeats .gitattributes "binary"/"-diff", which would otherwise
@@ -350,9 +307,7 @@ func untrackedChanges(repoDir string) ([]Change, error) {
 				return nil, err
 			}
 		}
-		if !bytes.Contains(data, []byte{0}) {
-			c.Added = splitLines(string(data))
-		}
+		c.Added = splitLines(string(data))
 		changes = append(changes, c)
 	}
 	return changes, nil

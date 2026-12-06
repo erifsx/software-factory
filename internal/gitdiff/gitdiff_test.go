@@ -218,15 +218,15 @@ func TestBinaryAndNoTrailingNewline(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := byPath(cs)
-	if len(m["bin.dat"].Added) != 0 {
-		t.Fatalf("binary added = %+v", m["bin.dat"].Added)
+	if _, ok := m["bin.dat"]; !ok {
+		t.Fatalf("bin.dat missing: %+v", cs)
 	}
 	if !reflect.DeepEqual(m["nonl.txt"].Added, []Line{{1, "x"}, {2, "y"}}) {
 		t.Fatalf("nonl added = %+v", m["nonl.txt"].Added)
 	}
 	write(t, dir, "bin2.dat", "\x00\x01")
 	cs, err = Changes(dir, Worktree, "")
-	if err != nil || len(cs) != 1 || len(cs[0].Added) != 0 {
+	if err != nil || len(cs) != 1 {
 		t.Fatalf("untracked binary: %+v %v", cs, err)
 	}
 }
@@ -349,5 +349,55 @@ func TestFileAt(t *testing.T) {
 	}
 	if _, _, err := FileAt(dir, "nosuchref", "d/a.txt"); err == nil {
 		t.Fatal("expected error for bad ref")
+	}
+}
+
+func TestNulByteCannotHideLines(t *testing.T) {
+	dir := initRepo(t)
+	write(t, dir, "base.txt", "b\n")
+	commitAll(t, dir, "base")
+	want := Line{2, "// eslint-disable"}
+	has := func(label string, cs []Change, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		for _, c := range cs {
+			if c.Path == "a.ts" {
+				for _, l := range c.Added {
+					if l == want {
+						return
+					}
+				}
+			}
+		}
+		t.Fatalf("%s: line hidden: %+v", label, cs)
+	}
+	// untracked
+	write(t, dir, "a.ts", "/*\x00*/\n// eslint-disable\n")
+	cs, err := Changes(dir, Worktree, "")
+	has("untracked", cs, err)
+	// staged
+	run(t, dir, "add", "a.ts")
+	cs, err = Changes(dir, Staged, "")
+	has("staged", cs, err)
+	// range
+	commitAll(t, dir, "add ts")
+	cs, err = Changes(dir, Range, "HEAD~1...HEAD")
+	has("range", cs, err)
+	// tracked-modified worktree
+	write(t, dir, "a.ts", "/*\x00*/\n// eslint-disable\n// eslint-disable\n")
+	cs, err = Changes(dir, Worktree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, l := range cs[0].Added {
+		if l.Text == "// eslint-disable" && l.N == 3 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("worktree: line hidden: %+v", cs)
 	}
 }
