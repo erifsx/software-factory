@@ -17,18 +17,27 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@v5
-        with: { go-version: stable }
-      - run: go install github.com/erifsx/software-factory/cmd/factory@main
-      - env:
+      # Pre-bootstrap, the base has no frame yet: nothing to check against.
+      # Checked before installing factory, so this job passes even while
+      # main cannot build it yet.
+      - id: frame
+        env:
           BASE_REF: ${{ github.base_ref }}
         run: |
-          # Pre-bootstrap, the base has no frame yet: nothing to check against.
-          if ! git show "origin/${BASE_REF}:.github/CODEOWNERS" 2>/dev/null | grep -q 'factory:frame-begin'; then
+          if git show "origin/${BASE_REF}:.github/CODEOWNERS" 2>/dev/null | grep -q 'factory:frame-begin'; then
+            echo "bootstrapped=true" >> "$GITHUB_OUTPUT"
+          else
             echo "::notice::frame not bootstrapped on ${BASE_REF} (.github/CODEOWNERS has no factory:frame-begin); skipping the frame check"
-            exit 0
           fi
-          factory frame check --range "origin/${BASE_REF}...HEAD"
+      - if: steps.frame.outputs.bootstrapped == 'true'
+        uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - if: steps.frame.outputs.bootstrapped == 'true'
+        run: go install github.com/erifsx/software-factory/cmd/factory@main
+      - if: steps.frame.outputs.bootstrapped == 'true'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: factory frame check --range "origin/${BASE_REF}...HEAD"
   verify:
     name: ci
     runs-on: ubuntu-latest
