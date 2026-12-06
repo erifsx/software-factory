@@ -1,0 +1,42 @@
+profile: ""
+agents:
+    enabled:
+        - claude
+        - codex
+        - bob
+        - opencode
+    implementer:
+        default: claude
+        fallback:
+            - codex
+            - opencode
+            - bob
+review:
+    panel:
+        - claude
+        - codex
+        - bob
+        - opencode
+    review_fix_rounds: 2
+    ci_fix_rounds: 3
+budgets:
+    wall_clock: 2h0m0s
+    max_turns: 200
+    max_cost_usd: 0
+github:
+    auth: pat
+    repo: ""
+    token_ref: ""
+    app_id_ref: ""
+    app_key_ref: ""
+onepassword:
+    account: ""
+    vault: ""
+critical_paths: []
+verify:
+    command: make verify
+spec_delta:
+    auto_ready: false
+runner:
+    sandbox: container
+plan_review_threshold: 10

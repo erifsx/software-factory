@@ -1,0 +1,28 @@
+# Post-merge audit: opens an issue if a frame change lands on the default
+# branch without a valid signature. Uses the API only; no checkout.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
+name: frame-audit
+on:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+  issues: write
+jobs:
+  audit:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    env:
+      # The Actions app token.
+      GITHUB_TOKEN: ${{ github.token }}
+      # Only needed when CODEOWNERS frame entries name teams (@org/team):
+      # factory uses it solely to resolve team membership, which needs read:org.
+      FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
+      FACTORY_AUDIT_BRANCH: ${{ github.ref_name }}
+    steps:
+      # TODO(1c): replace with pinned release download
+      - uses: actions/setup-go@v5
+        with: { go-version: stable }
+      - run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - run: factory frame audit --before ${{ github.event.before }} --after ${{ github.event.after }} --repo ${{ github.repository }} --branch "$FACTORY_AUDIT_BRANCH"

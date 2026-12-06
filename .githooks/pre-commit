@@ -1,0 +1,3 @@
+#!/bin/sh
+# factory: check staged changes against the frame, banned text and JSON pins.
+exec factory frame check --staged

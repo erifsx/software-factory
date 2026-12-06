@@ -1,0 +1,11 @@
+#!/bin/sh
+# factory: check the commits being pushed against the frame, banned text and JSON pins.
+if git rev-parse --verify --quiet '@{u}' >/dev/null 2>&1; then
+	range='@{u}...HEAD'
+elif git rev-parse --verify --quiet origin/HEAD >/dev/null 2>&1; then
+	range='origin/HEAD...HEAD'
+else
+	echo "factory: no upstream and no origin/HEAD; skipping frame check" >&2
+	exit 0
+fi
+exec factory frame check --range "$range"

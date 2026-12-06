@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v factory >/dev/null 2>&1 || { echo \"factory is not installed; install it (see AGENTS.md) — CI still enforces the frame\" >&2; exit 2; }; factory frame check --worktree 1>&2 || exit 2"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "input=$(cat); printf '%s' \"$input\" | grep -q '\"stop_hook_active\": *true' && exit 0; command -v factory >/dev/null 2>&1 || { echo \"factory is not installed; install it (see AGENTS.md) — CI still enforces the frame\" >&2; exit 2; }; factory frame check --worktree 1>&2 || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}
