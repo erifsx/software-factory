@@ -13,7 +13,7 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 const fixHint = "fix the code, not the rule"

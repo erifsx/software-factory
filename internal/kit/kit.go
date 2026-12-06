@@ -18,9 +18,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"software-factory/internal/config"
-	"software-factory/internal/frame"
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/config"
+	"github.com/erifsx/software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 //go:embed all:templates

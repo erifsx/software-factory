@@ -14,11 +14,11 @@ import (
 	"strconv"
 	"strings"
 
-	"software-factory/internal/config"
-	"software-factory/internal/frame"
-	"software-factory/internal/ghhost"
-	"software-factory/internal/github"
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/config"
+	"github.com/erifsx/software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 // Status is the outcome of one check.

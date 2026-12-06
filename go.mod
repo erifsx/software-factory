@@ -1,4 +1,4 @@
-module software-factory
+module github.com/erifsx/software-factory
 
 go 1.27.4
 

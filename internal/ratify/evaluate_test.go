@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/frame"
 )
 
 type fakeTeams struct {

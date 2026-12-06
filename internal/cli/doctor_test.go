@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/ghhost"
-	"software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/github"
 )
 
 func TestDoctorOutsideRepoFails(t *testing.T) {

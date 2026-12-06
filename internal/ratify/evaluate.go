@@ -6,7 +6,7 @@ import (
 	"sort"
 	"strings"
 
-	"software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/frame"
 )
 
 // maxVerifyCalls bounds ssh-keygen invocations per Evaluate.

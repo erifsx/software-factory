@@ -13,7 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 var acceptedKeyTypes = map[string]bool{

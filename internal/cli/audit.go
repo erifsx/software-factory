@@ -9,11 +9,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"software-factory/internal/frame"
-	"software-factory/internal/ghhost"
-	"software-factory/internal/gitdiff"
-	"software-factory/internal/github"
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 const (

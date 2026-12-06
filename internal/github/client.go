@@ -16,8 +16,8 @@ import (
 
 	"github.com/cli/go-gh/v2/pkg/api"
 
-	"software-factory/internal/ghhost"
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 // ErrProtectionUnknown means branch protection could not be read (HTTP 403:

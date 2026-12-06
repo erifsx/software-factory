@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 // CheckRunCall records one CreateCheckRun call.

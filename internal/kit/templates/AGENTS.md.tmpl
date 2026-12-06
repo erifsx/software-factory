@@ -22,8 +22,9 @@ Profile: `{{.Profile}}`.
   the same command.
 - `factory frame check` checks your changes against the frame, banned text and
   JSON pins. The git hooks and the Claude Code hooks run it for you.
-- Install `factory` with `go install <factory module>/cmd/factory@latest`. The
-  hooks need it on PATH; without it they fail, and CI still enforces the frame.
+- Install `factory` with
+  `go install github.com/erifsx/software-factory/cmd/factory@latest`. The hooks
+  need it on PATH; without it they fail, and CI still enforces the frame.
 
 ## Layout
 

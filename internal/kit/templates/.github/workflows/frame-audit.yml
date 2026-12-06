@@ -24,5 +24,5 @@ jobs:
       # TODO(1c): replace with pinned release download
       - uses: actions/setup-go@v5
         with: { go-version: stable }
-      - run: go install "${{ vars.FACTORY_MODULE || 'software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+      - run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
       - run: factory frame audit --before ${{ github.event.before }} --after ${{ github.event.after }} --repo ${{ github.repository }} --branch "$FACTORY_AUDIT_BRANCH"

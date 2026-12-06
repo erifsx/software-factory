@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/config"
-	"software-factory/internal/frame"
+	"github.com/erifsx/software-factory/internal/config"
+	"github.com/erifsx/software-factory/internal/frame"
 )
 
 var kitFiles = []string{

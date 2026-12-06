@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"software-factory/internal/cli"
+	"github.com/erifsx/software-factory/internal/cli"
 )
 
 func main() {

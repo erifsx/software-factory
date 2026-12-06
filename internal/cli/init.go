@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"software-factory/internal/kit"
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/kit"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 const signersPath = ".factory/allowed_signers"

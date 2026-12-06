@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/ratify"
 )
 
 const (

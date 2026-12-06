@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/config"
-	"software-factory/internal/ghhost"
-	"software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/config"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/github"
 )
 
 const codeowners = `# factory:frame-begin

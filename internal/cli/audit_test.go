@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/gitdiff"
-	"software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/github"
 )
 
 const (

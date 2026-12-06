@@ -64,7 +64,7 @@ func setup(t *testing.T) *env {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	build := exec.Command("go", "build", "-o", filepath.Join(binDir, "factory"), "software-factory/cmd/factory")
+	build := exec.Command("go", "build", "-o", filepath.Join(binDir, "factory"), "github.com/erifsx/software-factory/cmd/factory")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}

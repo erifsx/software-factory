@@ -7,7 +7,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 func addChange(path, text string) []gitdiff.Change {

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/ghhost"
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/ghhost"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 // toServer sends every request to srv, whatever host it names.

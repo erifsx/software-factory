@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"software-factory/internal/gitdiff"
+	"github.com/erifsx/software-factory/internal/gitdiff"
 )
 
 const testCodeowners = `# factory:frame-begin

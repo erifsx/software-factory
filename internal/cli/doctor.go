@@ -8,8 +8,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"software-factory/internal/config"
-	"software-factory/internal/doctor"
+	"github.com/erifsx/software-factory/internal/config"
+	"github.com/erifsx/software-factory/internal/doctor"
 )
 
 func newDoctorCmd() *cobra.Command {

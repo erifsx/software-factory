@@ -23,7 +23,7 @@ jobs:
         uses: actions/setup-go@v5
         with: { go-version: stable }
       - if: github.event_name == 'pull_request'
-        run: go install "${{ vars.FACTORY_MODULE || 'software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
+        run: go install "${{ vars.FACTORY_MODULE || 'github.com/erifsx/software-factory' }}/cmd/factory@${{ vars.FACTORY_VERSION || 'latest' }}"
       # Read-only tripwire: frame changes warn here; factory/frame enforces signatures.
       - if: github.event_name == 'pull_request'
         env:
