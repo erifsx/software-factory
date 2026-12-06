@@ -6,8 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
+
+var principalRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$`)
 
 // Namespace is the SSH signature namespace for ratification.
 const Namespace = "factory-ratify"
@@ -19,9 +22,13 @@ type Signer interface {
 	Sign(data []byte) (sig []byte, err error)
 }
 
-// OnePasswordSocket is the 1Password SSH agent socket path.
+// OnePasswordSocket is the 1Password SSH agent socket path. It returns "" when
+// the home directory cannot be determined; callers must treat "" as unavailable.
 func OnePasswordSocket() string {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
 	return filepath.Join(home, "Library", "Group Containers", "2BUA8C4S2C.com.1password", "t", "agent.sock")
 }
 
@@ -64,9 +71,9 @@ func readFirstLine(path string) (string, error) {
 	return line, nil
 }
 
-// env returns the process environment with SSH_AUTH_SOCK replaced by sock, or
+// childEnv returns the process environment with SSH_AUTH_SOCK replaced by sock, or
 // removed when sock is empty.
-func env(sock string) []string {
+func childEnv(sock string) []string {
 	var out []string
 	for _, e := range os.Environ() {
 		if !strings.HasPrefix(e, "SSH_AUTH_SOCK=") {
@@ -107,7 +114,7 @@ func sign(data []byte, keyPath string, useAgent bool, sock string) ([]byte, erro
 	}
 	args = append(args, df)
 	cmd := exec.Command("ssh-keygen", args...)
-	cmd.Env = env(sock)
+	cmd.Env = childEnv(sock)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -123,7 +130,7 @@ func sign(data []byte, keyPath string, useAgent bool, sock string) ([]byte, erro
 // Verify checks sig over data against allowedSigners for principal in the
 // factory-ratify namespace.
 func Verify(data, sig []byte, allowedSigners []byte, principal string) error {
-	if principal == "" || strings.HasPrefix(principal, "-") || strings.ContainsAny(principal, " \t\r\n,") {
+	if !principalRE.MatchString(principal) {
 		return fmt.Errorf("invalid principal %q", principal)
 	}
 	dir, cleanup, err := privateTemp()
