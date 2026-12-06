@@ -31,7 +31,7 @@ Supports github.com, GitHub Enterprise Cloud (`*.ghe.com`) and GitHub Enterprise
 
 ## Influences and attribution
 
-This project stands on other people's ideas. Where we borrowed a design, we re-implemented it; no code was copied unless noted.
+This project stands on other people's ideas.
 
 - **Trellis**, by **Rob Yates** and Grove ([repo](https://github.com/grove-hq/trellis), Apache-2.0; [post](https://grovehq.com/blog/trellis-open-source)). It is the direct inspiration for the frame: guardrail files listed in CODEOWNERS, owner ratification signed with a hardware-backed SSH key, banned text, JSON pins, import fences, and checks at several stages with only CI binding.
 - **[Grove's software factory](https://grovehq.com/blog/software-factory)**, by Rob Yates: agent-ready specs, isolated worktrees, agents testing their own work, and layered review.
