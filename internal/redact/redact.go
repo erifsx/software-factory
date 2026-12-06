@@ -140,6 +140,18 @@ func (r *Redactor) String(s string) string {
 	return apply(s, spans(s, vals))
 }
 
+// Contains reports whether s holds any registered value, in any of its
+// registered forms (whole, per line, JSON-escaped).
+func (r *Redactor) Contains(s string) bool {
+	vals, _ := r.snapshot()
+	for _, v := range vals {
+		if strings.Contains(s, v) {
+			return true
+		}
+	}
+	return false
+}
+
 // Writer returns a redacting writer over w. It holds a partial line until a
 // newline, Flush or Close, so a secret split across writes is caught. A
 // partial line longer than 64 KiB is emitted, except for the trailing bytes

@@ -93,9 +93,10 @@ const (
 )
 
 // Create makes a standalone clone of repoDir at path with a new branch cut
-// from base, a branch name. The branch starts at repoDir's
-// refs/remotes/origin/<base> when that exists (callers fetch it first), else
-// at repoDir's local <base>. The clone has no remote, hooks are disabled
+// from base, a branch name. When repoDir has refs/remotes/origin/<base>
+// (callers fetch it first) the clone holds only that history, so unpushed
+// local commits never enter it; otherwise it is cloned from repoDir's local
+// <base>. The clone has no remote, hooks are disabled
 // (core.hooksPath=/dev/null) and commits are authored by factory-agent.
 // Create refuses a relative path, a path that already exists (file,
 // directory or symlink), a branch name git rejects, and a base that looks
@@ -142,34 +143,48 @@ func Create(repoDir, path, branch, base string) error {
 	return nil
 }
 
+// clone builds the clone at path. With refs/remotes/origin/<base> in src,
+// it starts from an empty repo and fetches only that ref, so unpushed local
+// commits in src never enter the clone. Otherwise it clones src's local
+// <base> and drops the origin remote.
 func clone(src, path, branch, base string) error {
-	if err := runGit(src, "-c", "core.hooksPath=/dev/null", "clone", "--quiet", "--no-hardlinks",
-		"--single-branch", "--branch", base, "--", "file://"+src, path); err != nil {
-		return err
-	}
-	start := base
 	tracking := "refs/remotes/origin/" + base
+	var steps [][]string
 	if runGit(src, "show-ref", "--verify", "--quiet", tracking) == nil {
-		if err := runGit(path, "-c", "core.hooksPath=/dev/null", "fetch", "--quiet", "--no-tags",
-			"origin", "+"+tracking+":refs/factory/base"); err != nil {
+		if err := runGit(src, "init", "--quiet", "--", path); err != nil {
 			return err
 		}
-		start = "refs/factory/base"
+		if err := runGit(path, "config", "--local", "core.hooksPath", "/dev/null"); err != nil {
+			return err
+		}
+		if err := runGit(path, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+			"--", "file://"+src, "+"+tracking+":refs/factory/base"); err != nil {
+			return err
+		}
+		steps = [][]string{
+			{"checkout", "--quiet", "-b", branch, "refs/factory/base"},
+			{"update-ref", "-d", "refs/factory/base"},
+		}
+	} else {
+		if err := runGit(src, "-c", "core.hooksPath=/dev/null", "clone", "--quiet", "--no-hardlinks",
+			"--single-branch", "--branch", base, "--", "file://"+src, path); err != nil {
+			return err
+		}
+		steps = [][]string{
+			{"config", "--local", "core.hooksPath", "/dev/null"},
+			{"checkout", "--quiet", "-b", branch},
+			{"remote", "remove", "origin"},
+		}
 	}
-	steps := [][]string{
-		{"config", "--local", "core.hooksPath", "/dev/null"},
-		{"config", "--local", "user.name", AgentName},
-		{"config", "--local", "user.email", AgentEmail},
-		{"checkout", "--quiet", "-b", branch, start},
-		{"remote", "remove", "origin"},
-	}
+	steps = append(steps,
+		[]string{"config", "--local", "core.hooksPath", "/dev/null"},
+		[]string{"config", "--local", "user.name", AgentName},
+		[]string{"config", "--local", "user.email", AgentEmail},
+	)
 	for _, args := range steps {
 		if err := runGit(path, args...); err != nil {
 			return err
 		}
-	}
-	if start != base {
-		return runGit(path, "update-ref", "-d", start)
 	}
 	return nil
 }

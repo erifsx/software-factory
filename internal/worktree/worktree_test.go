@@ -139,17 +139,39 @@ func TestCreateRemove(t *testing.T) {
 
 func TestCreatePrefersOriginTrackingRef(t *testing.T) {
 	repo := newRepo(t)
-	// origin/main is ahead of the local main.
-	git(t, repo, "commit", "--allow-empty", "-m", "upstream")
-	ahead := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
-	git(t, repo, "update-ref", "refs/remotes/origin/main", ahead)
-	git(t, repo, "reset", "-q", "--hard", "HEAD~1")
+	pushed := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
+	git(t, repo, "update-ref", "refs/remotes/origin/main", pushed)
+	// An unpushed local commit must never enter the clone.
+	if err := os.WriteFile(filepath.Join(repo, "local"), []byte("unpushed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "local")
+	git(t, repo, "commit", "-m", "local only")
+	local := strings.TrimSpace(git(t, repo, "rev-parse", "HEAD"))
 	p := filepath.Join(t.TempDir(), "c")
 	if err := Create(repo, p, "factory/1-x", "main"); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.TrimSpace(git(t, p, "rev-parse", "HEAD")); got != ahead {
-		t.Errorf("clone HEAD %s, want origin/main %s", got, ahead)
+	if got := strings.TrimSpace(git(t, p, "rev-parse", "HEAD")); got != pushed {
+		t.Errorf("clone HEAD %s, want origin/main %s", got, pushed)
+	}
+	if got := strings.TrimSpace(git(t, p, "branch", "--show-current")); got != "factory/1-x" {
+		t.Errorf("branch %q", got)
+	}
+	if err := exec.Command("git", "-C", p, "cat-file", "-e", local).Run(); err == nil {
+		t.Error("unpushed local commit is in the clone")
+	}
+	if fi, err := os.Lstat(filepath.Join(p, ".git")); err != nil || !fi.IsDir() {
+		t.Fatalf(".git is not a directory: %v", err)
+	}
+	if got := strings.TrimSpace(git(t, p, "remote")); got != "" {
+		t.Errorf("remotes %q", got)
+	}
+	if got := strings.TrimSpace(git(t, p, "config", "--local", "core.hooksPath")); got != "/dev/null" {
+		t.Errorf("hooksPath %q", got)
+	}
+	if got := strings.TrimSpace(git(t, p, "for-each-ref", "refs/factory/")); got != "" {
+		t.Errorf("temp refs left: %q", got)
 	}
 }
 

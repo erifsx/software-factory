@@ -10,12 +10,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/erifsx/software-factory/internal/agent"
+	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/creds"
+	"github.com/erifsx/software-factory/internal/frame"
 	"github.com/erifsx/software-factory/internal/github"
 	"github.com/erifsx/software-factory/internal/redact"
 	"github.com/erifsx/software-factory/internal/sandbox"
@@ -743,5 +746,199 @@ func TestParseEnvTemplate(t *testing.T) {
 		} else if strings.Contains(err.Error(), "plain-secret") {
 			t.Errorf("error echoes the value: %v", err)
 		}
+	}
+}
+
+func (h *harness) assertNotPushed() {
+	t := h.t
+	t.Helper()
+	if len(h.pushes) != 0 || len(h.gh.CreatedPRs) != 0 {
+		t.Error("pushed or opened a PR")
+	}
+	if err := exec.Command("git", "-C", h.repoDir, "show-ref", "--verify", "--quiet", "refs/heads/factory/7-add-x").Run(); err == nil {
+		t.Error("imported branch left in RepoDir")
+	}
+	if got := tgit(t, h.repoDir, "for-each-ref", "refs/factory/"); got != "" {
+		t.Errorf("import refs left: %q", got)
+	}
+	if _, err := os.Stat(h.worktree()); err != nil {
+		t.Errorf("clone not kept: %v", err)
+	}
+}
+
+func TestTaskSecretInBranchRefused(t *testing.T) {
+	cases := map[string]func(t *testing.T, wt, secret string){
+		"content": func(t *testing.T, wt, secret string) { commitIn(t, wt, "cfg.txt", "token="+secret+"\n") },
+		"message": func(t *testing.T, wt, secret string) {
+			put(t, wt, "a.txt", "a\n")
+			tgit(t, wt, "add", "-A")
+			tgit(t, wt, "commit", "-q", "-m", "leak "+secret)
+		},
+		"filename": func(t *testing.T, wt, secret string) { commitIn(t, wt, "f-"+secret+".txt", "x\n") },
+	}
+	for name, leak := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, goodBody)
+			h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+				leak(t, s.Worktree, s.Env["CLAUDE_CODE_OAUTH_TOKEN"])
+				return agentJSON("done"), 0
+			}
+			_, err := h.run()
+			if err == nil || !strings.Contains(err.Error(), "a registered secret appears in the branch; refusing to push") {
+				t.Fatalf("err %v", err)
+			}
+			h.assertNotPushed()
+		})
+	}
+}
+
+func TestTaskVerifyChangesBranch(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["verify"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "dump.txt", s.Env["DB_PASSWORD"]+"\n")
+		return "ok\n", 0
+	}
+	_, err := h.run()
+	if err == nil || !strings.Contains(err.Error(), "verify changed the branch; refusing to push") {
+		t.Fatalf("err %v", err)
+	}
+	h.assertNotPushed()
+}
+
+func TestTaskRefusesAlternates(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "hello.txt", "hello\n")
+		put(t, s.Worktree, ".git/objects/info/alternates", "/elsewhere/objects\n")
+		return agentJSON("done"), 0
+	}
+	if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "alternates") {
+		t.Fatalf("err %v", err)
+	}
+	h.assertNotPushed()
+}
+
+func TestTaskScratchCleanup(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["plan"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "docs/superpowers/plans/plan.md", "# plan\n")
+		put(t, s.Scratch, "ro/inner/f", "x")
+		if err := os.Chmod(filepath.Join(s.Scratch, "ro", "inner"), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(s.Scratch, "ro"), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return agentJSON("planned"), 0
+	}
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		commitIn(t, s.Worktree, "hello.txt", "hello\n")
+		put(t, s.Scratch, "ro2/f", "x")
+		if err := os.Chmod(filepath.Join(s.Scratch, "ro2"), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return agentJSON("done"), 0
+	}
+	h.runner.hooks["verify"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		put(t, s.Scratch, "ro3/f", "x")
+		if err := os.Chmod(filepath.Join(s.Scratch, "ro3"), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		return "ok\n", 0
+	}
+	out, err := h.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(h.stateDir, "factory", "runs", out.RunID, "scratch")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("scratch left behind: %v", err)
+	}
+	if len(out.Warnings) != 0 {
+		t.Errorf("warnings %v", out.Warnings)
+	}
+}
+
+func TestTaskScratchCleanupFailureIsReported(t *testing.T) {
+	orig := removeTree
+	t.Cleanup(func() { removeTree = orig })
+	// The first removal is verify's scratch reset; the final cleanup fails.
+	calls := 0
+	removeTree = func(dir string) error {
+		calls++
+		err := orig(dir)
+		if calls >= 2 {
+			return errors.New("boom")
+		}
+		return err
+	}
+	h := newHarness(t, goodBody)
+	out, err := h.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range out.Warnings {
+		found = found || strings.Contains(w, "scratch") && strings.Contains(w, "boom")
+	}
+	if !found {
+		t.Fatalf("warnings %v", out.Warnings)
+	}
+	runDir := filepath.Join(h.stateDir, "factory", "runs", out.RunID)
+	for _, f := range []string{"run.log", "run.json"} {
+		if b, _ := os.ReadFile(filepath.Join(runDir, f)); !strings.Contains(string(b), "boom") {
+			t.Errorf("%s lacks the warning: %s", f, b)
+		}
+	}
+
+	// On a failed run the warning is part of the error.
+	calls = 0
+	h = newHarness(t, goodBody)
+	h.runner.hooks["verify"] = func(t *testing.T, s sandbox.Spec) (string, int) { return "bad\n", 1 }
+	if _, err := h.run(); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func TestAcceptanceCriteriaIgnoresFences(t *testing.T) {
+	for _, body := range []string{
+		"```\n## Acceptance criteria\n- [ ] x\n```\n",
+		"## Acceptance criteria\n```md\n- [ ] in a fence\n```\n",
+		"~~~\n## Acceptance criteria\n~~~\n- [ ] after the fence, not under a heading\n",
+	} {
+		if hasAcceptanceCriteria(body) {
+			t.Errorf("accepted %q", body)
+		}
+	}
+	if !hasAcceptanceCriteria("```\n# fenced\n```\n## Acceptance criteria\n- [ ] real\n") {
+		t.Error("rejected criteria after a fence")
+	}
+}
+
+func TestPRBodyRedactsBeforeQuoting(t *testing.T) {
+	red := redact.New()
+	secret := "s3c\x01ret-value-123"
+	red.Add(secret)
+	rep := frame.Report{
+		FrameChanges: []string{".factory/" + secret},
+		Violations:   []frame.Violation{{Rule: "r", Path: "p" + secret, Line: 1, Message: "m " + secret}},
+	}
+	body := red.String(prBody(7, "plan.md", nil, rep, errors.New("e "+secret), "", "rid", red.String))
+	if strings.Contains(body, strconv.Quote(secret)[1:len(strconv.Quote(secret))-1]) || strings.Contains(body, secret) {
+		t.Fatalf("secret survived quoting:\n%s", body)
+	}
+	if !strings.Contains(body, "[REDACTED]") {
+		t.Fatalf("no redaction:\n%s", body)
+	}
+}
+
+func TestWallClockDefault(t *testing.T) {
+	c := config.Default()
+	c.Budgets.WallClock.Duration = 0
+	if got := wallClock(c); got != 2*time.Hour {
+		t.Errorf("got %v", got)
+	}
+	c.Budgets.WallClock.Duration = time.Minute
+	if got := wallClock(c); got != time.Minute {
+		t.Errorf("got %v", got)
 	}
 }

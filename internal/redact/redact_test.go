@@ -110,3 +110,22 @@ func TestWriterEmitsAtCap(t *testing.T) {
 		t.Fatal("expected partial emit at cap")
 	}
 }
+
+func TestContains(t *testing.T) {
+	r := New()
+	if r.Contains("anything") {
+		t.Fatal("empty redactor matched")
+	}
+	r.Add("tok\"en-1234")
+	r.Add("line-one-aaaa\nline-two-bbbb")
+	for _, s := range []string{"x tok\"en-1234 y", `{"k":"tok\"en-1234"}`, "only line-two-bbbb here"} {
+		if !r.Contains(s) {
+			t.Errorf("missed %q", s)
+		}
+	}
+	for _, s := range []string{"", "tok", "token-1234", "[REDACTED]"} {
+		if r.Contains(s) {
+			t.Errorf("false hit %q", s)
+		}
+	}
+}

@@ -73,6 +73,9 @@ type Outcome struct {
 	PR                      int
 	Blocked                 string
 	Phases                  []PhaseRecord
+	// Warnings lists things the caller should show: a host sandbox, frame
+	// changes and violations, a scratch dir that could not be removed.
+	Warnings []string `json:",omitempty"`
 }
 
 // PhaseRecord is one row of the run record. Subtype is the agent's result
@@ -168,10 +171,19 @@ func Run(ctx context.Context, o Options, d Deps) (Outcome, error) {
 		r.warn(hostWarning)
 	}
 	scratch := filepath.Join(runDir, "scratch")
-	defer os.RemoveAll(scratch)
+	defer func() { _ = removeTree(scratch) }() // safety net; normally already gone
 	r.scratch = scratch
 
 	err = r.execute(ctx, wt)
+	// The scratch dir is always removed, before run.json is written, so a
+	// failure to remove it is recorded.
+	if cerr := removeTree(scratch); cerr != nil {
+		msg := fmt.Sprintf("scratch dir %s was not removed: %v", scratch, cerr)
+		r.warn(msg)
+		if err != nil {
+			err = fmt.Errorf("%w\nwarning: %s", err, msg)
+		}
+	}
 	if err != nil {
 		err = r.fail(err)
 	}
@@ -181,18 +193,19 @@ func Run(ctx context.Context, o Options, d Deps) (Outcome, error) {
 
 // run carries the state of one execution.
 type run struct {
-	o       Options
-	d       Deps
-	out     *Outcome
-	iss     github.Issue
-	runDir  string
-	scratch string
-	branch  string
-	base    string
-	kind    agent.SandboxKind
-	runner  sandbox.Runner
-	log     *os.File
-	rec     *record
+	o        Options
+	d        Deps
+	out      *Outcome
+	iss      github.Issue
+	runDir   string
+	scratch  string
+	branch   string
+	base     string
+	kind     agent.SandboxKind
+	runner   sandbox.Runner
+	log      *os.File
+	rec      *record
+	imported bool // refs/heads/<branch> was created in RepoDir by this run
 }
 
 // record is run.json: the Outcome plus context. Everything is redacted
@@ -209,7 +222,6 @@ type record struct {
 	FrameChanges []string
 	Violations   []frame.Violation
 	FrameError   string `json:",omitempty"`
-	Warnings     []string
 }
 
 func (r *run) execute(ctx context.Context, wt string) error {
@@ -268,6 +280,9 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	if err != nil {
 		return err
 	}
+	// The factory does not know each CLI's required variables, so it only
+	// requires at least one configured credential; every configured one must
+	// resolve.
 	ac, ok := uc.Agents[name]
 	if !ok || len(ac.Env) == 0 {
 		return fmt.Errorf("agent %s has no credentials: add agents.%s.env (op:// references) to the user config ~/.config/factory/factory.yaml", name, name)
@@ -287,7 +302,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 
 	runCtx := ctx
 	var deadline time.Time
-	if wc := cfg.Budgets.WallClock.Duration; wc > 0 {
+	if wc := wallClock(cfg); wc > 0 {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, wc)
 		defer cancel()
@@ -337,6 +352,14 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		summary = res.Summary
 	}
 
+	// Record the branch tip the agents produced, read through a fetch into
+	// RepoDir (never by running git in the clone).
+	defer r.dropImportRefs()
+	tipSHA, err := r.snapshot(ctx, wt, "implement", true)
+	if err != nil {
+		return err
+	}
+
 	// 7. Verify, with only FACTORY_RUN and the dev/test secrets.
 	if err := r.verify(runCtx, wt, image, cfg.Verify.Command, verifyEnv, remaining()); err != nil {
 		return err
@@ -345,7 +368,18 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	// 8. Import the agent's commits into RepoDir, then run the frame
 	// tripwire on the branch range. Host git only ever runs in RepoDir,
 	// never with the agent-controlled clone as its repository.
-	if err := r.importBranch(ctx, wt); err != nil {
+	after, err := r.snapshot(ctx, wt, "verify", false)
+	if err != nil {
+		return err
+	}
+	if after != tipSHA {
+		return errors.New("verify changed the branch; refusing to push")
+	}
+	if err := r.importBranch(ctx, tipSHA); err != nil {
+		return err
+	}
+	if err := r.scanSecrets(ctx); err != nil {
+		r.dropBranch()
 		return err
 	}
 	n, err := git(ctx, o.RepoDir, "rev-list", "--count", "origin/"+r.base+".."+r.branch)
@@ -362,17 +396,17 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		r.warn("frame check failed: " + ferr.Error())
 	}
 	for _, p := range rep.FrameChanges {
-		r.warn("frame change: " + display(p))
+		r.warn("frame change: " + display(d.Red.String(p)))
 	}
 	for _, v := range rep.Violations {
-		r.warn(fmt.Sprintf("frame violation: %s:%d %s: %s", display(v.Path), v.Line, v.Rule, display(v.Message)))
+		r.warn(fmt.Sprintf("frame violation: %s:%d %s: %s", display(d.Red.String(v.Path)), v.Line, d.Red.String(v.Rule), display(d.Red.String(v.Message))))
 	}
 
 	// 9. Push from the host, then a draft PR.
 	if err := d.Push(o.RepoDir, r.branch); err != nil {
 		return fmt.Errorf("push %s: %w", r.branch, err)
 	}
-	body := prBody(o.Issue, planPath, r.out.Phases, rep, ferr, d.Red.String(summary), r.out.RunID)
+	body := prBody(o.Issue, planPath, r.out.Phases, rep, ferr, d.Red.String(summary), r.out.RunID, d.Red.String)
 	pr, err := d.GH.CreatePR(o.Repo, r.branch, r.base, d.Red.String(r.iss.Title), d.Red.String(body), true)
 	if err != nil {
 		return fmt.Errorf("create PR (branch %s is pushed): %w", r.branch, err)
@@ -382,39 +416,122 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	return nil
 }
 
-// importBranch fetches the clone's branch into RepoDir's refs/heads/<branch>
-// (which must not exist yet) and checks that it is the clone's HEAD. Git
-// runs in RepoDir with hooks and fsmonitor off; the clone is only a fetch
-// source.
-func (r *run) importBranch(ctx context.Context, clone string) error {
-	repoDir := r.o.RepoDir
-	if exists, err := branchExists(ctx, repoDir, r.branch); err != nil {
+func (r *run) importRef(name string) string {
+	return "refs/factory/import/" + r.out.RunID + "/" + name
+}
+
+// checkClone refuses a clone whose .git is not a real directory or that
+// borrows objects through alternates.
+func checkClone(clone string) error {
+	fi, err := os.Lstat(filepath.Join(clone, ".git"))
+	if err != nil || !fi.IsDir() {
+		return errors.New("import: the task clone's .git is not a directory; refusing to import")
+	}
+	for _, alt := range []string{"objects/info/alternates", "objects/info/http-alternates"} {
+		if _, err := os.Lstat(filepath.Join(clone, ".git", filepath.FromSlash(alt))); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("import: the task clone has .git/%s; refusing to import", alt)
+		}
+	}
+	return nil
+}
+
+// snapshot fetches the clone's branch (and, with checkHead, its HEAD) into
+// temporary refs in RepoDir and returns the branch tip. With checkHead the
+// clone's HEAD must be the branch tip. Git runs only in RepoDir, with hooks
+// and fsmonitor off and object checking on; the clone is only a fetch source.
+func (r *run) snapshot(ctx context.Context, clone, label string, checkHead bool) (string, error) {
+	if err := checkClone(clone); err != nil {
+		return "", err
+	}
+	branchRef, tmp := "refs/heads/"+r.branch, r.importRef(label)
+	refspecs := []string{"+" + branchRef + ":" + tmp}
+	if checkHead {
+		refspecs = append(refspecs, "+HEAD:"+r.importRef(label+"-head"))
+	}
+	args := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true",
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+		"--", "file://" + clone}, refspecs...)
+	if _, err := git(ctx, r.o.RepoDir, args...); err != nil {
+		return "", fmt.Errorf("import %s from the task clone: %w", r.branch, err)
+	}
+	tip, err := revParse(ctx, r.o.RepoDir, tmp)
+	if err != nil {
+		return "", err
+	}
+	if checkHead {
+		head, err := revParse(ctx, r.o.RepoDir, r.importRef(label+"-head"))
+		if err != nil {
+			return "", err
+		}
+		if head != tip {
+			return "", fmt.Errorf("import: the clone's HEAD (%s) is not the tip of %s (%s); the agent left HEAD elsewhere", head, r.branch, tip)
+		}
+	}
+	return tip, nil
+}
+
+func revParse(ctx context.Context, repoDir, ref string) (string, error) {
+	out, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("import: %w", err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// importBranch creates RepoDir's refs/heads/<branch> at sha; the branch
+// must not exist yet.
+func (r *run) importBranch(ctx context.Context, sha string) error {
+	if exists, err := branchExists(ctx, r.o.RepoDir, r.branch); err != nil {
 		return err
 	} else if exists {
-		return fmt.Errorf("import: branch %s already exists in %s; refusing to overwrite it", r.branch, repoDir)
+		return fmt.Errorf("import: branch %s already exists in %s; refusing to overwrite it", r.branch, r.o.RepoDir)
 	}
-	headRef := "refs/factory/import/" + r.out.RunID + "/head"
-	branchRef := "refs/heads/" + r.branch
-	defer func() { _, _ = git(context.Background(), repoDir, "update-ref", "-d", headRef) }()
-	if _, err := git(ctx, repoDir, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=always", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-		"--", "file://"+clone, "+HEAD:"+headRef, branchRef+":"+branchRef); err != nil {
-		return fmt.Errorf("import %s from the task clone: %w", r.branch, err)
-	}
-	tip, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", branchRef+"^{commit}")
-	if err != nil {
+	// An empty old value makes update-ref fail if the ref appeared meanwhile.
+	if _, err := git(ctx, r.o.RepoDir, "update-ref", "refs/heads/"+r.branch, sha, ""); err != nil {
 		return fmt.Errorf("import: %w", err)
 	}
-	head, err := git(ctx, repoDir, "rev-parse", "--verify", "--end-of-options", headRef+"^{commit}")
+	r.imported = true
+	r.logf("imported %s at %s from the task clone", r.branch, sha)
+	return nil
+}
+
+// dropBranch deletes the branch importBranch created.
+func (r *run) dropBranch() {
+	if r.imported {
+		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", "refs/heads/"+r.branch)
+		r.imported = false
+		r.logf("deleted the imported branch %s from %s", r.branch, r.o.RepoDir)
+	}
+}
+
+func (r *run) dropImportRefs() {
+	out, err := git(context.Background(), r.o.RepoDir, "for-each-ref", "--format=%(refname)", "refs/factory/import/"+r.out.RunID+"/")
 	if err != nil {
-		return fmt.Errorf("import: %w", err)
+		return
 	}
-	if strings.TrimSpace(tip) != strings.TrimSpace(head) {
-		_, _ = git(context.Background(), repoDir, "update-ref", "-d", branchRef)
-		return fmt.Errorf("import: the clone's HEAD (%s) is not the tip of %s (%s); the agent left HEAD elsewhere",
-			strings.TrimSpace(head), r.branch, strings.TrimSpace(tip))
+	for _, ref := range strings.Fields(out) {
+		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", ref)
 	}
-	r.logf("imported %s at %s from the task clone", r.branch, strings.TrimSpace(tip))
+}
+
+// scanSecrets refuses a branch whose diff, file names, commit messages or
+// identities hold a registered secret value.
+func (r *run) scanSecrets(ctx context.Context) error {
+	rng := "origin/" + r.base + ".." + r.branch
+	for _, args := range [][]string{
+		{"-c", "core.quotepath=false", "diff", "-U0", "--text", "--no-ext-diff", "--no-textconv", "--no-color", rng},
+		{"log", "--no-color", "--format=%an%n%ae%n%cn%n%ce%n%B", rng},
+		{"diff", "--name-only", "-z", "--no-color", rng},
+	} {
+		out, err := git(ctx, r.o.RepoDir, args...)
+		if err != nil {
+			return fmt.Errorf("secret scan: %w", err)
+		}
+		if r.d.Red.Contains(out) {
+			return errors.New("a registered secret appears in the branch; refusing to push")
+		}
+	}
 	return nil
 }
 
@@ -440,7 +557,7 @@ func (r *run) agentPhase(ctx context.Context, ag agent.Agent, req agent.Request)
 func (r *run) verify(ctx context.Context, wt, image, command string, secrets map[string]string, timeout time.Duration) error {
 	// A fresh scratch (HOME) so nothing an agent left there runs with the
 	// dev secrets.
-	if err := os.RemoveAll(r.scratch); err != nil {
+	if err := removeTree(r.scratch); err != nil {
 		return fmt.Errorf("reset scratch: %w", err)
 	}
 	if err := mkdirPrivate(r.scratch); err != nil {
@@ -517,7 +634,8 @@ func (r *run) logf(format string, a ...any) {
 }
 
 func (r *run) warn(msg string) {
-	r.rec.Warnings = append(r.rec.Warnings, msg)
+	msg = r.d.Red.String(msg)
+	r.out.Warnings = append(r.out.Warnings, msg)
 	r.logf("warning: %s", msg)
 }
 
@@ -616,6 +734,9 @@ func isWriter(perm string) bool {
 }
 
 // writerGate checks the issue author, and the actor when it is someone else.
+// Gating the author covers the body too: GitHub lets only the author and
+// users with write (triage) access edit an issue body, so a non-writer
+// cannot rewrite a writer's issue.
 func writerGate(gh github.Client, repo, author, actor string) error {
 	if author == "" {
 		return errors.New("refusing: the issue has no author")
@@ -640,15 +761,29 @@ var (
 	acHeadingRE = regexp.MustCompile(`(?i)^##[ \t]+acceptance criteria[ \t]*$`)
 	headingRE   = regexp.MustCompile(`^#{1,2}[ \t]`)
 	openItemRE  = regexp.MustCompile(`^[ \t]*- \[ \][ \t]+\S`)
+	fenceRE     = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
 )
 
 // hasAcceptanceCriteria reports whether body has a "## Acceptance criteria"
 // heading followed, before the next heading of level 1 or 2, by at least one
-// "- [ ]" item.
+// "- [ ]" item. Lines inside fenced code blocks count as neither.
 func hasAcceptanceCriteria(body string) bool {
 	in := false
+	fence := "" // the open fence, or "" outside one
 	for _, line := range strings.Split(body, "\n") {
 		line = strings.TrimRight(line, "\r")
+		if m := fenceRE.FindStringSubmatch(line); m != nil {
+			switch {
+			case fence == "":
+				fence = m[1]
+			case m[1][0] == fence[0] && len(m[1]) >= len(fence) && strings.TrimSpace(line[strings.Index(line, m[1])+len(m[1]):]) == "":
+				fence = ""
+			}
+			continue
+		}
+		if fence != "" {
+			continue
+		}
 		switch {
 		case acHeadingRE.MatchString(line):
 			in = true
@@ -659,6 +794,30 @@ func hasAcceptanceCriteria(body string) bool {
 		}
 	}
 	return false
+}
+
+// wallClock is the run's wall-clock budget; an unset or non-positive value
+// falls back to the built-in default.
+func wallClock(c *config.Config) time.Duration {
+	if d := c.Budgets.WallClock.Duration; d > 0 {
+		return d
+	}
+	return config.Default().Budgets.WallClock.Duration
+}
+
+// removeTree removes dir even when an agent left directories without write
+// or search permission in it: every directory is made u+rwx first.
+// A variable so tests can make it fail.
+var removeTree = func(dir string) error {
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if d != nil && d.IsDir() {
+			if fi, ierr := d.Info(); ierr == nil {
+				_ = os.Chmod(p, fi.Mode().Perm()|0o700)
+			}
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
 }
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -897,10 +1056,13 @@ func truncate(s string, n int) string {
 
 // prBody renders the draft PR description. summary must already be redacted;
 // the caller redacts the whole body again.
-func prBody(issue int, planPath string, phases []PhaseRecord, rep frame.Report, frameErr error, summary, runID string) string {
+//
+// red is applied to every element before display() quotes it, since quoting
+// can turn a secret into a form the redactor does not know.
+func prBody(issue int, planPath string, phases []PhaseRecord, rep frame.Report, frameErr error, summary, runID string, red func(string) string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Closes #%d\n\n", issue)
-	fmt.Fprintf(&b, "Draft opened by `factory task`. Plan: %s\n\n", code(planPath))
+	fmt.Fprintf(&b, "Draft opened by `factory task`. Plan: %s\n\n", code(red(planPath)))
 
 	b.WriteString("## Run record\n\n| Phase | Agent | Duration | Cost | Turns |\n|---|---|---|---|---|\n")
 	for _, p := range phases {
@@ -920,14 +1082,14 @@ func prBody(issue int, planPath string, phases []PhaseRecord, rep frame.Report, 
 	b.WriteString("\n## Frame tripwire\n\n")
 	switch {
 	case frameErr != nil:
-		fmt.Fprintf(&b, "**The frame check could not run:** %s\n\n", code(frameErr.Error()))
+		fmt.Fprintf(&b, "**The frame check could not run:** %s\n\n", code(red(frameErr.Error())))
 	case len(rep.FrameChanges) == 0 && len(rep.Violations) == 0:
 		b.WriteString("No frame changes and no violations.\n\n")
 	}
 	if len(rep.FrameChanges) > 0 {
 		b.WriteString("**Frame changes** (need an owner signature, `factory frame ratify`):\n\n")
 		for _, p := range rep.FrameChanges {
-			fmt.Fprintf(&b, "- %s\n", code(p))
+			fmt.Fprintf(&b, "- %s\n", code(red(p)))
 		}
 		b.WriteString("\n")
 	}
@@ -938,7 +1100,7 @@ func prBody(issue int, planPath string, phases []PhaseRecord, rep frame.Report, 
 			if v.Line > 0 {
 				loc += ":" + strconv.Itoa(v.Line)
 			}
-			fmt.Fprintf(&b, "- %s %s: %s\n", code(loc), code(v.Rule), code(v.Message))
+			fmt.Fprintf(&b, "- %s %s: %s\n", code(red(loc)), code(red(v.Rule)), code(red(v.Message)))
 		}
 		b.WriteString("\n")
 	}
