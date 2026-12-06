@@ -63,8 +63,9 @@ type Deps struct {
 	Red    *redact.Redactor
 	Agents func(name string) (agent.Agent, error) // nil: agent.Get
 	// Push pushes branch to origin from repoDir, on the host, with the
-	// user's GitHub credentials (`git push -u origin <branch>`).
-	Push func(repoDir, branch string) error
+	// user's GitHub credentials (`git push -u origin <branch>`). It must
+	// stop when ctx is cancelled.
+	Push func(ctx context.Context, repoDir, branch string) error
 }
 
 // Outcome is the result of a run. Blocked holds the redacted blocker when an
@@ -405,7 +406,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	}
 
 	// 9. Push from the host, then a draft PR.
-	if err := d.Push(o.RepoDir, r.branch); err != nil {
+	if err := d.Push(ctx, o.RepoDir, r.branch); err != nil {
 		return fmt.Errorf("push %s: %w", r.branch, err)
 	}
 	body := prBody(o.Issue, planPath, r.out.Phases, rep, ferr, d.Red.String(summary), r.out.RunID, d.Red.String)

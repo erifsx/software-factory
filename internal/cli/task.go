@@ -164,16 +164,39 @@ func stateDir() (string, error) {
 }
 
 // hostPush pushes branch from repoDir (never from the agent's clone) with the
-// user's GitHub credentials. https origins authenticate through gh.
-func hostPush(repoDir, branch string) error {
-	args := []string{"-C", repoDir}
-	if strings.HasPrefix(originURL(repoDir), "https://") {
-		args = append(args, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
-	}
-	args = append(args, "push", "-u", "origin", branch)
-	out, err := exec.CommandContext(context.Background(), "git", args...).CombinedOutput()
+// user's GitHub credentials. https origins authenticate through gh. It never
+// prompts: a push that needs input fails instead of hanging.
+func hostPush(ctx context.Context, repoDir, branch string) error {
+	cmd := exec.CommandContext(ctx, "git", pushArgs(originURL(repoDir), repoDir, branch)...)
+	cmd.Env = pushEnv(os.Environ())
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("git push %s: %w: %s", branch, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// pushArgs is the git argv for the factory push.
+//
+// Repo hooks are skipped (core.hooksPath=/dev/null): the branch holds
+// agent-written commits that factory already frame-checked and secret-scanned
+// before this push, and CI is the binding gate. A repo pre-push hook would
+// run on the host, outside the sandbox, with the user's credentials.
+func pushArgs(origin, repoDir, branch string) []string {
+	args := []string{"-C", repoDir, "-c", "core.hooksPath=/dev/null"}
+	if strings.HasPrefix(origin, "https://") {
+		args = append(args, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential")
+	}
+	return append(args, "push", "-u", "origin", branch)
+}
+
+// pushEnv is env with GIT_TERMINAL_PROMPT=0, so git never asks for input.
+func pushEnv(env []string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, "GIT_TERMINAL_PROMPT=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, "GIT_TERMINAL_PROMPT=0")
 }

@@ -3,7 +3,10 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -120,10 +123,39 @@ func TestHostPushPlainRemote(t *testing.T) {
 			t.Fatalf("git %v: %v: %s", args, err, out)
 		}
 	}
-	if err := hostPush(work, "factory/1-x"); err != nil {
+	// A pre-push hook in the repo must not run (or block) the factory push.
+	hooks := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hooks, "pre-push"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", work, "config", "core.hooksPath", hooks).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if err := hostPush(context.Background(), work, "factory/1-x"); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/factory/1-x").CombinedOutput(); err != nil {
 		t.Fatalf("branch not pushed: %v: %s", err, out)
+	}
+}
+
+func TestPushArgs(t *testing.T) {
+	got := pushArgs("https://github.com/a/b.git", "/repo", "factory/1-x")
+	want := []string{"-C", "/repo", "-c", "core.hooksPath=/dev/null",
+		"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+		"push", "-u", "origin", "factory/1-x"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("https:\n got %q\nwant %q", got, want)
+	}
+	got = pushArgs("git@github.com:a/b.git", "/repo", "factory/1-x")
+	want = []string{"-C", "/repo", "-c", "core.hooksPath=/dev/null", "push", "-u", "origin", "factory/1-x"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("plain:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestHostPushNoPrompt(t *testing.T) {
+	if got := pushEnv([]string{"A=1", "GIT_TERMINAL_PROMPT=1"}); !reflect.DeepEqual(got, []string{"A=1", "GIT_TERMINAL_PROMPT=0"}) {
+		t.Fatalf("env %q", got)
 	}
 }

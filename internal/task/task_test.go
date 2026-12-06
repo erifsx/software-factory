@@ -234,7 +234,7 @@ func newHarness(t *testing.T, body string) *harness {
 			}
 			return agent.Get(name)
 		},
-		Push: func(dir, branch string) error {
+		Push: func(_ context.Context, dir, branch string) error {
 			h.pushes = append(h.pushes, dir+"|"+branch)
 			return nil
 		},
@@ -984,5 +984,58 @@ func TestWallClockDefault(t *testing.T) {
 	c.Budgets.WallClock.Duration = time.Minute
 	if got := wallClock(c); got != time.Minute {
 		t.Errorf("got %v", got)
+	}
+}
+
+// Cancelling the run (Ctrl-C, SIGTERM) while an agent runs in a container
+// kills and removes the container, removes the env file and the scratch
+// dir, and still writes run.json.
+func TestTaskCancelCleansUp(t *testing.T) {
+	h := newHarness(t, goodBody)
+	bin := t.TempDir()
+	log, started := filepath.Join(bin, "log"), filepath.Join(bin, "started")
+	docker := filepath.Join(bin, "docker")
+	script := "#!/bin/sh\necho \"$*\" >> '" + log + "'\n" +
+		"if [ \"$1\" = run ]; then : > '" + started + "'; exec sleep 30; fi\n"
+	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpRoot := t.TempDir()
+	h.deps.Runner = sandbox.DockerRunner{Docker: docker, UID: os.Getuid(), GID: os.Getgid(), TmpRoot: tmpRoot,
+		AllowedRoots: []string{filepath.Join(h.stateDir, "factory")}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for i := 0; i < 1000; i++ {
+			if _, err := os.Stat(started); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+	out, err := Run(ctx, h.opts, h.deps)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v", err)
+	}
+	b, _ := os.ReadFile(log)
+	name := "factory-" + out.RunID + "-plan"
+	if !strings.Contains(string(b), "kill "+name) || !strings.Contains(string(b), "rm -f "+name) {
+		t.Errorf("container not killed and removed; docker calls:\n%s", b)
+	}
+	runDir := filepath.Join(h.stateDir, "factory", "runs", out.RunID)
+	rec, rerr := os.ReadFile(filepath.Join(runDir, "run.json"))
+	if rerr != nil || !strings.Contains(string(rec), `"Status": "error"`) {
+		t.Errorf("run.json: %v %s", rerr, rec)
+	}
+	if es, _ := os.ReadDir(tmpRoot); len(es) != 0 {
+		t.Errorf("env-file dir left behind: %v", es)
+	}
+	if _, err := os.Lstat(filepath.Join(runDir, "scratch")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("scratch left behind: %v", err)
+	}
+	if len(h.pushes) != 0 {
+		t.Error("pushed after cancel")
 	}
 }
