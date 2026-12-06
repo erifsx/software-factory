@@ -26,6 +26,7 @@ func auditFake(t *testing.T, paths ...string) *github.Fake {
 		changes = append(changes, gitdiff.Change{Path: p, Status: 'M'})
 	}
 	f.AddRange(tRepo, aBefore, aAfter, []string{aCommit}, changes...)
+	f.AddRange(tRepo, aAfter, aBefore, nil) // a plain push drops nothing
 	// The PR landed as its head: the same frame bytes at the pushed commit.
 	f.SetFile(tRepo, aAfter, ".factory/rules.json", `{"v":2}`)
 	return f
@@ -275,6 +276,19 @@ func TestAuditPRMissingBaseCodeownersIsReported(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	if is := oneIssue(t, f); !strings.Contains(is.Body, "could not evaluate PR #7") {
+		t.Fatalf("body:\n%s", is.Body)
+	}
+}
+
+func TestAuditForcePushDroppedFramePath(t *testing.T) {
+	f := auditFake(t)
+	f.AddRange(tRepo, aBefore, aAfter, []string{aCommit})
+	f.AddRange(tRepo, aAfter, aBefore, nil, gitdiff.Change{Path: "Makefile", Status: 'M'})
+	if code, out := auditRun(t, f); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	is := oneIssue(t, f)
+	if !strings.Contains(is.Body, "`Makefile`") || !strings.Contains(is.Body, "force-push removed/reverted changes") {
 		t.Fatalf("body:\n%s", is.Body)
 	}
 }

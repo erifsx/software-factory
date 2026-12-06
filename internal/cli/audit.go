@@ -187,7 +187,25 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after s
 	if err != nil {
 		return 0, err
 	}
-	framePaths, warn, err := framePathsAt(c, repo, before, touchedPaths(changes))
+	// Compare is three-dot (merge-base to after), so a force-push that rewinds
+	// or diverges the branch hides what it dropped. The reverse comparison
+	// lists those paths; no PR in before..after can cover them.
+	back, err := c.Compare(repo, after, before)
+	if err != nil {
+		return 0, err
+	}
+	forward := touchedPaths(changes)
+	inForward := map[string]bool{}
+	for _, p := range forward {
+		inForward[p] = true
+	}
+	touched := append([]string(nil), forward...)
+	for _, p := range touchedPaths(back) {
+		if !inForward[p] {
+			touched = append(touched, p)
+		}
+	}
+	framePaths, warn, err := framePathsAt(c, repo, before, touched)
 	if err != nil {
 		return 0, err
 	}
@@ -237,6 +255,7 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after s
 			continue
 		}
 		// A PR covers a path only if the path landed exactly as the PR's head has it.
+		headErr := false
 		for _, f := range pf.payload.Files {
 			landed, _, err := c.Entry(repo, after, f.Path)
 			if err != nil {
@@ -244,7 +263,10 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after s
 			}
 			head, _, err := c.Entry(repo, pf.pr.HeadSHA, f.Path)
 			if err != nil {
-				notes = append(notes, fmt.Sprintf("could not evaluate PR #%d: %v", p.Number, err))
+				if !headErr {
+					notes = append(notes, fmt.Sprintf("could not evaluate PR #%d: %v", p.Number, err))
+					headErr = true
+				}
 				continue
 			}
 			if landed == head {
@@ -260,6 +282,15 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after s
 		if !covered[p] {
 			uncovered = append(uncovered, p)
 		}
+	}
+	var removed []string
+	for _, p := range uncovered {
+		if !inForward[p] {
+			removed = append(removed, p)
+		}
+	}
+	if len(removed) > 0 {
+		notes = append(notes, "A force-push removed/reverted changes to these paths (they were in the previous history but not in the new one):\n\n"+pathList(removed))
 	}
 	if len(uncovered) > 0 {
 		reports = append(reports, report{paths: uncovered, notes: notes})
