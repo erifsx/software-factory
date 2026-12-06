@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -27,6 +29,7 @@ var templates embed.FS
 const (
 	codeownersPath = ".github/CODEOWNERS"
 	makefilePath   = "Makefile"
+	settingsPath   = ".claude/settings.json"
 	beginMarker    = "# factory:frame-begin"
 	endMarker      = "# factory:frame-end"
 )
@@ -99,16 +102,25 @@ func Apply(repoRoot string, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	// Compute every change before writing anything, so a malformed CODEOWNERS
-	// leaves the repo untouched.
+	// or settings.json leaves the repo untouched.
 	codeowners, err := mergeCodeowners(repoRoot, block(opts))
 	if err != nil {
 		return Result{}, err
 	}
 	files = append(files, file{path: codeownersPath, content: codeowners, mode: 0o644})
+	for i, f := range files {
+		if f.path == settingsPath {
+			if files[i].content, err = mergeSettings(repoRoot, f.content); err != nil {
+				return Result{}, err
+			}
+		}
+	}
 
 	var res Result
 	for _, f := range files {
-		status, err := put(repoRoot, f, opts.Force || f.path == codeownersPath)
+		// Merged files are always rewritten when the merge changed them.
+		merged := f.path == codeownersPath || f.path == settingsPath
+		status, err := put(repoRoot, f, opts.Force || merged)
 		if err != nil {
 			return res, fmt.Errorf("write %s: %w", f.path, err)
 		}
@@ -243,6 +255,99 @@ func mergeCodeowners(repoRoot string, blk []string) ([]byte, error) {
 	merged := append(append([]string(nil), lines[:begin]...), strings.Join(blk, eol)+tail)
 	merged = append(merged, lines[end+1:]...)
 	return []byte(strings.Join(merged, "\n")), nil
+}
+
+// mergeSettings adds the kit's Claude Code hooks (kit, the template
+// settings.json) to an existing settings.json. A hook entry is added only when
+// no entry for that event already runs an identical command; every other key
+// is kept. It returns the existing bytes unchanged when nothing is added, and
+// errors (writing nothing) on invalid JSON.
+func mergeSettings(repoRoot string, kit []byte) ([]byte, error) {
+	old, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(settingsPath)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return kit, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	invalid := func(why string) error {
+		return fmt.Errorf("%s: %s; fix it by hand and re-run", settingsPath, why)
+	}
+	var cur map[string]any
+	dec := json.NewDecoder(bytes.NewReader(old))
+	dec.UseNumber()
+	if err := dec.Decode(&cur); err != nil || cur == nil {
+		return nil, invalid(fmt.Sprintf("not a JSON object (%v)", err))
+	}
+	if dec.More() {
+		return nil, invalid("trailing data after the JSON object")
+	}
+	var want struct {
+		Hooks map[string][]map[string]any `json:"hooks"`
+	}
+	if err := json.Unmarshal(kit, &want); err != nil {
+		return nil, err
+	}
+	hooks := map[string]any{}
+	if h, ok := cur["hooks"]; ok {
+		if hooks, ok = h.(map[string]any); !ok {
+			return nil, invalid(`"hooks" is not an object`)
+		}
+	}
+	changed := false
+	for _, event := range slices.Sorted(maps.Keys(want.Hooks)) {
+		var entries []any
+		if e, ok := hooks[event]; ok {
+			if entries, ok = e.([]any); !ok {
+				return nil, invalid(fmt.Sprintf("hooks.%s is not an array", event))
+			}
+		}
+		for _, w := range want.Hooks[event] {
+			if !hasCommand(entries, commands(w)) {
+				entries = append(entries, w)
+				changed = true
+			}
+		}
+		hooks[event] = entries
+	}
+	if !changed {
+		return old, nil
+	}
+	cur["hooks"] = hooks
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // keep "1>&2" readable
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(cur); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// commands lists the command strings of a hook entry's hooks.
+func commands(entry any) []string {
+	e, _ := entry.(map[string]any)
+	hs, _ := e["hooks"].([]any)
+	var out []string
+	for _, h := range hs {
+		if m, ok := h.(map[string]any); ok {
+			if c, ok := m["command"].(string); ok {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
+// hasCommand reports whether any entry runs every one of cmds.
+func hasCommand(entries []any, cmds []string) bool {
+	for _, e := range entries {
+		have := commands(e)
+		if len(cmds) > 0 && !slices.ContainsFunc(cmds, func(c string) bool { return !slices.Contains(have, c) }) {
+			return true
+		}
+	}
+	return false
 }
 
 type status int

@@ -9,8 +9,8 @@ import (
 	"software-factory/internal/gitdiff"
 )
 
-// StatusCall records one SetStatus call.
-type StatusCall struct{ Repo, SHA, Context, State, Description string }
+// CheckRunCall records one CreateCheckRun call.
+type CheckRunCall struct{ Repo, SHA, Name, Conclusion, Title, Summary string }
 
 // IssueCall records one OpenIssue call.
 type IssueCall struct {
@@ -29,7 +29,7 @@ type Fake struct {
 	PRComments map[string][]string
 	Labels     map[string][]string
 	Teams      map[string][]string
-	Statuses   []StatusCall
+	CheckRuns  []CheckRunCall
 	Issues     []IssueCall
 	Posted     []string // bodies posted through Comment
 	Calls      []string // method names, in call order
@@ -151,11 +151,11 @@ func (f *Fake) Comment(repo string, n int, body string) error {
 	return nil
 }
 
-func (f *Fake) SetStatus(repo, sha, context, state, description string) error {
-	if err := f.call("SetStatus"); err != nil {
+func (f *Fake) CreateCheckRun(repo, sha, name, conclusion, title, summary string) error {
+	if err := f.call("CreateCheckRun"); err != nil {
 		return err
 	}
-	f.Statuses = append(f.Statuses, StatusCall{repo, sha, context, state, description})
+	f.CheckRuns = append(f.CheckRuns, CheckRunCall{repo, sha, name, conclusion, title, summary})
 	return nil
 }
 

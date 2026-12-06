@@ -135,11 +135,11 @@ func newFrameCheckCmd() *cobra.Command {
 var newGitHubClient = github.NewClient
 
 const (
-	statusContext      = "factory/frame"
+	checkName          = "factory/frame"
 	unsignedLabel      = "factory:frame-unsigned"
 	codeownersPath     = ".github/CODEOWNERS"
 	allowedSignersPath = ".factory/allowed_signers"
-	maxDescription     = 140 // GitHub's limit on status descriptions
+	maxDescription     = 140 // keeps the check run title to one readable line
 )
 
 var (
@@ -497,7 +497,7 @@ type teamResolver struct{ c github.Client }
 
 func (t teamResolver) Members(team string) ([]string, error) { return t.c.TeamMembers(team) }
 
-// unsignedDescription lists unsigned paths within GitHub's description limit.
+// unsignedDescription lists unsigned paths within maxDescription runes.
 func unsignedDescription(paths []string) string {
 	s := "unsigned: " + strings.Join(paths, ", ")
 	if r := []rune(s); len(r) > maxDescription {
@@ -507,26 +507,33 @@ func unsignedDescription(paths []string) string {
 }
 
 // verdict evaluates pf against the base allowed_signers and the PR's comments.
-func verdict(c github.Client, repo string, n int, pf prFrame) (state, desc string, err error) {
+// The summary is the check run body; for failures it lists every unsigned path.
+func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, err error) {
 	if len(pf.payload.Files) == 0 {
-		return "success", "no frame changes", nil
+		return "success", "no frame changes", "This pull request changes no frame files.", nil
 	}
 	allowed, _, err := readRegular(c, repo, pf.pr.BaseSHA, allowedSignersPath) // missing: nobody is enrolled
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	bodies, err := c.Comments(repo, n)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	st, err := ratify.Evaluate(pf.base, pf.payload, ratify.ParseComments(bodies), allowed, teamResolver{c})
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if st.Ratified {
-		return "success", "frame changes ratified", nil
+		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", nil
 	}
-	return "failure", unsignedDescription(st.Unsigned), nil
+	var b strings.Builder
+	b.WriteString("Frame changes without a valid owner signature:\n\n")
+	for _, p := range st.Unsigned {
+		fmt.Fprintf(&b, "- `%s`\n", p)
+	}
+	fmt.Fprintf(&b, "\nAn owner ratifies them with `factory frame ratify %d`.\n", n)
+	return "failure", unsignedDescription(st.Unsigned), b.String(), nil
 }
 
 func newFrameVerifyCmd() *cobra.Command {
@@ -534,10 +541,10 @@ func newFrameVerifyCmd() *cobra.Command {
 	var n int
 	c := &cobra.Command{
 		Use:   "verify --pr <n>",
-		Short: "Set the factory/frame status of a PR from its ratification comments (CI)",
+		Short: "Set the factory/frame check run of a PR from its ratification comments (CI)",
 		Long: "Evaluate a PR's frame changes against owner signatures, using CODEOWNERS and\n" +
-			".factory/allowed_signers from the base SHA. Sets the factory/frame status on the\n" +
-			"head SHA and the factory:frame-unsigned label. Exits 0 whatever the verdict;\n" +
+			".factory/allowed_signers from the base SHA. Creates a factory/frame check run on\n" +
+			"the head SHA and the factory:frame-unsigned label. Exits 0 whatever the verdict;\n" +
 			"exit 3 on internal errors.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
@@ -568,8 +575,8 @@ func newFrameVerifyCmd() *cobra.Command {
 					}
 				}
 				if pf.pr.HeadSHA != "" {
-					if serr := client.SetStatus(repo, pf.pr.HeadSHA, statusContext, "failure", desc); serr != nil {
-						err = fmt.Errorf("%w (and setting the failure status failed: %v)", err, serr)
+					if serr := client.CreateCheckRun(repo, pf.pr.HeadSHA, checkName, "failure", desc, desc+"; see the workflow logs."); serr != nil {
+						err = fmt.Errorf("%w (and creating the failure check run failed: %v)", err, serr)
 					}
 				}
 				return fail(cmd, err)
@@ -577,7 +584,7 @@ func newFrameVerifyCmd() *cobra.Command {
 			if err != nil {
 				return internal(err)
 			}
-			state, desc, err := verdict(client, repo, n, pf)
+			state, desc, summary, err := verdict(client, repo, n, pf)
 			if err != nil {
 				return internal(err)
 			}
@@ -592,7 +599,7 @@ func newFrameVerifyCmd() *cobra.Command {
 			if err := recheckPR(client, repo, pf.pr); err != nil {
 				return internal(err)
 			}
-			if err := client.SetStatus(repo, pf.pr.HeadSHA, statusContext, state, desc); err != nil {
+			if err := client.CreateCheckRun(repo, pf.pr.HeadSHA, checkName, state, desc, summary); err != nil {
 				return fail(cmd, err)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", state, desc)

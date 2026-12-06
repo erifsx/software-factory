@@ -298,3 +298,111 @@ func TestNoOverwriteWithoutForce(t *testing.T) {
 		t.Fatal("Makefile overwritten")
 	}
 }
+
+func TestFrameWorkflowsUseCheckRuns(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice"})
+	for _, w := range []string{"frame.yml", "frame-verify.yml"} {
+		s := read(t, dir, ".github/workflows/"+w)
+		if !strings.Contains(s, "\n  checks: write\n") || strings.Contains(s, "statuses:") {
+			t.Errorf("%s permissions:\n%s", w, s)
+		}
+		if !strings.Contains(s, "\n    name: frame-verify-runner\n") {
+			t.Errorf("%s job is not named frame-verify-runner", w)
+		}
+	}
+	// Check runs need the Actions app token; the org PAT is only for team lookups.
+	for _, w := range []string{"frame.yml", "frame-verify.yml", "frame-audit.yml"} {
+		s := read(t, dir, ".github/workflows/"+w)
+		if !strings.Contains(s, "GITHUB_TOKEN: ${{ github.token }}\n") ||
+			!strings.Contains(s, "FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}\n") || strings.Contains(s, "FACTORY_ORG_TOKEN ||") {
+			t.Errorf("%s token env:\n%s", w, s)
+		}
+	}
+	for _, w := range []string{"ci.yml", "frame.yml", "frame-verify.yml", "frame-audit.yml"} {
+		s := read(t, dir, ".github/workflows/"+w)
+		for _, l := range strings.Split(s, "\n") {
+			if strings.Contains(l, "name:") && strings.Contains(l, "factory/frame") {
+				t.Errorf("%s names something factory/frame: %q", w, l)
+			}
+		}
+	}
+}
+
+const kitHook = "factory frame check --worktree 1>&2 || exit 2"
+
+func TestClaudeSettingsMerge(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, ".claude/settings.json", `{
+  "permissions": {"allow": ["Bash(make verify)"]},
+  "hooks": {
+    "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
+    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "guard"}]}]
+  }
+}`)
+	res := apply(t, dir, Options{Owner: "alice"})
+	if !slices.Contains(res.Updated, ".claude/settings.json") {
+		t.Fatalf("not updated: %+v", res)
+	}
+	raw := read(t, dir, ".claude/settings.json")
+	var s struct {
+		Permissions map[string][]string `json:"permissions"`
+		Hooks       map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct{ Type, Command string }
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(s.Permissions["allow"], []string{"Bash(make verify)"}) {
+		t.Fatalf("permissions lost:\n%s", raw)
+	}
+	if len(s.Hooks["PreToolUse"]) != 1 || s.Hooks["PreToolUse"][0].Hooks[0].Command != "guard" {
+		t.Fatalf("PreToolUse lost:\n%s", raw)
+	}
+	post := s.Hooks["PostToolUse"]
+	if len(post) != 2 || post[0].Hooks[0].Command != "echo hi" ||
+		post[1].Matcher != "Edit|Write|MultiEdit" || post[1].Hooks[0].Command != kitHook {
+		t.Fatalf("PostToolUse:\n%s", raw)
+	}
+	if st := s.Hooks["Stop"]; len(st) != 1 || st[0].Hooks[0].Command != kitHook {
+		t.Fatalf("Stop:\n%s", raw)
+	}
+	if !strings.Contains(raw, "\n  \"hooks\": {\n") || !strings.HasSuffix(raw, "}\n") || !strings.Contains(raw, kitHook) {
+		t.Fatalf("not pretty-printed:\n%s", raw)
+	}
+	// Merging again finds the hooks present and changes nothing.
+	if res := apply(t, dir, Options{Owner: "alice"}); !slices.Contains(res.Skipped, ".claude/settings.json") {
+		t.Fatalf("second merge: %+v", res)
+	}
+	if read(t, dir, ".claude/settings.json") != raw {
+		t.Fatal("second merge rewrote settings.json")
+	}
+}
+
+func TestClaudeSettingsHookAlreadyPresent(t *testing.T) {
+	dir := t.TempDir()
+	orig := `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"` + kitHook + `"}]}],"Stop":[{"hooks":[{"type":"command","command":"` + kitHook + `"}]}]}}`
+	write(t, dir, ".claude/settings.json", orig)
+	res := apply(t, dir, Options{Owner: "alice"})
+	if !slices.Contains(res.Skipped, ".claude/settings.json") || read(t, dir, ".claude/settings.json") != orig {
+		t.Fatalf("settings with the hooks already present were changed: %+v", res)
+	}
+}
+
+func TestClaudeSettingsInvalid(t *testing.T) {
+	for _, c := range []string{`{"hooks": `, `[]`, `{"hooks": []}`, `{"hooks": {"Stop": {}}}`} {
+		dir := t.TempDir()
+		write(t, dir, ".claude/settings.json", c)
+		if _, err := Apply(dir, Options{Owner: "alice"}); err == nil {
+			t.Errorf("no error for %q", c)
+		}
+		if read(t, dir, ".claude/settings.json") != c {
+			t.Errorf("invalid settings overwritten: %q", c)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil {
+			t.Errorf("kit written despite invalid settings %q", c)
+		}
+	}
+}

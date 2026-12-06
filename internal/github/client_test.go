@@ -1,9 +1,11 @@
 package github
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -24,7 +26,7 @@ func testClient(t *testing.T, h http.HandlerFunc) *restClient {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := newClient("tok", toServer{srv})
+	c, err := newClient("tok", "", toServer{srv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,5 +189,64 @@ func TestTeamMembersPaginates(t *testing.T) {
 	got, err := c.TeamMembers("acme/platform")
 	if err != nil || strings.Join(got, ",") != "alice,bob" {
 		t.Fatalf("got %v %v", got, err)
+	}
+}
+
+func TestCreateCheckRun(t *testing.T) {
+	var got map[string]any
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/acme/widgets/check-runs" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"id":1}`)
+	})
+	if err := c.CreateCheckRun("acme/widgets", "h1", "factory/frame", "failure", "unsigned: a", "- `a`"); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"name": "factory/frame", "head_sha": "h1", "status": "completed", "conclusion": "failure",
+		"output": map[string]any{"title": "unsigned: a", "summary": "- `a`"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("body %v", got)
+	}
+	if err := c.CreateCheckRun("acme/widgets", "h1", "factory/frame", "pending", "t", "s"); err == nil {
+		t.Fatal("accepted conclusion pending")
+	}
+}
+
+func TestOrgTokenOnlyForTeams(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/orgs/acme/teams/platform/members":
+			if auth != "token orgtok" {
+				t.Errorf("team lookup used %q", auth)
+			}
+			fmt.Fprint(w, `[{"login":"alice"}]`)
+		case "/repos/acme/widgets/check-runs":
+			if auth != "token tok" {
+				t.Errorf("check run used %q", auth)
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c, err := newClient("tok", "orgtok", toServer{srv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.TeamMembers("acme/platform"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CreateCheckRun("acme/widgets", "h1", "factory/frame", "success", "t", "s"); err != nil {
+		t.Fatal(err)
 	}
 }

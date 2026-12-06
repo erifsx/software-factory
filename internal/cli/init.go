@@ -138,9 +138,11 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 	}
 	fmt.Fprintf(out, "bootstrap commit created: %s\n", sha)
 	fmt.Fprintln(out, "push this commit yourself, then apply the branch ruleset:")
-	fmt.Fprintln(out, "  1. Require status checks to pass: factory/frame and ci")
+	fmt.Fprintln(out, `  1. Require status checks to pass: factory/frame and ci, each with its source restricted to the "GitHub Actions" app`)
 	fmt.Fprintln(out, "  2. Require 1 approving review")
 	fmt.Fprintln(out, "  3. Block force pushes")
 	fmt.Fprintln(out, "  4. Leave the bypass list empty")
+	fmt.Fprintln(out, "  5. Give automation tokens (the factory daemon's PAT) no Workflows permission, so agents can't add workflows that impersonate checks")
+	fmt.Fprintf(out, "  6. On GitHub Team/Enterprise, add a push ruleset restricting .github/workflows/** to the owner (@%s)\n", owner)
 	return nil
 }

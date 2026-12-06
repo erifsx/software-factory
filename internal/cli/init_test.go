@@ -97,7 +97,8 @@ func TestInitBootstrap(t *testing.T) {
 	for _, s := range []string{
 		"bootstrap commit created: " + sha + "\n",
 		"push this commit yourself, then apply the branch ruleset:\n",
-		"factory/frame", "ci", "1 approving review", "force pushes", "bypass list",
+		"factory/frame", "ci", `"GitHub Actions"`, "1 approving review", "force pushes", "bypass list",
+		"no Workflows permission", ".github/workflows/**",
 	} {
 		if !strings.Contains(stdout, s) {
 			t.Errorf("stdout lacks %q:\n%s", s, stdout)

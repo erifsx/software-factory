@@ -1,4 +1,4 @@
-# Re-verifies "factory/frame" when a ratify signature is posted as a PR
+# Re-creates the "factory/frame" check run when a ratify signature is posted as a PR
 # comment. issue_comment runs the default branch's copy of this workflow; it
 # never checks out PR code.
 name: frame-verify
@@ -9,15 +9,20 @@ permissions:
   contents: read
   pull-requests: write
   issues: write
-  statuses: write
+  checks: write
 jobs:
   verify:
+    # Never name this job factory/frame: the only check by that name must be
+    # the one `factory frame verify` creates.
+    name: frame-verify-runner
     if: github.event.issue.pull_request && contains(github.event.comment.body, 'factory:ratify')
     runs-on: ubuntu-latest
     env:
-      # FACTORY_ORG_TOKEN is only needed when CODEOWNERS frame entries name
-      # teams (@org/team): resolving team membership needs read:org.
-      GITHUB_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN || github.token }}
+      # The Actions app token: check runs can only be created by GitHub Apps.
+      GITHUB_TOKEN: ${{ github.token }}
+      # Only needed when CODEOWNERS frame entries name teams (@org/team):
+      # factory uses it solely to resolve team membership, which needs read:org.
+      FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
     steps:
       # TODO(1c): replace with pinned release download
       - uses: actions/setup-go@v5

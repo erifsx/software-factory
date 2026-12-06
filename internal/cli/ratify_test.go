@@ -122,13 +122,13 @@ func signArgs(c, key, as string) []string {
 	return []string{"frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "file:" + key, "--as", as}
 }
 
-func lastStatus(t *testing.T, f *github.Fake) github.StatusCall {
+func lastCheck(t *testing.T, f *github.Fake) github.CheckRunCall {
 	t.Helper()
-	if len(f.Statuses) == 0 {
-		t.Fatal("no status set")
+	if len(f.CheckRuns) == 0 {
+		t.Fatal("no check run created")
 	}
-	s := f.Statuses[len(f.Statuses)-1]
-	if s.Repo != tRepo || s.Context != "factory/frame" {
+	s := f.CheckRuns[len(f.CheckRuns)-1]
+	if s.Repo != tRepo || s.Name != "factory/frame" {
 		t.Fatalf("status %+v", s)
 	}
 	return s
@@ -247,8 +247,8 @@ func TestVerifySetsSuccess(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("verify exit %d: %s", code, out)
 	}
-	s := lastStatus(t, f)
-	if s.SHA != tHead || s.State != "success" || s.Description != "frame changes ratified" {
+	s := lastCheck(t, f)
+	if s.SHA != tHead || s.Conclusion != "success" || s.Title != "frame changes ratified" {
 		t.Fatalf("status %+v", s)
 	}
 	if got := f.Labels[github.Key(tRepo, tPR)]; len(got) != 1 || got[0] != "keep" {
@@ -265,8 +265,8 @@ func TestVerifyNoFrameChanges(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	s := lastStatus(t, f)
-	if s.State != "success" || s.Description != "no frame changes" || s.SHA != tHead {
+	s := lastCheck(t, f)
+	if s.Conclusion != "success" || s.Title != "no frame changes" || s.SHA != tHead {
 		t.Fatalf("status %+v", s)
 	}
 }
@@ -285,8 +285,8 @@ func TestVerifyUsesBaseAllowedSigners(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	s := lastStatus(t, f)
-	if s.State != "failure" || !strings.Contains(s.Description, ".factory/allowed_signers") {
+	s := lastCheck(t, f)
+	if s.Conclusion != "failure" || !strings.Contains(s.Title, ".factory/allowed_signers") {
 		t.Fatalf("status %+v", s)
 	}
 }
@@ -299,7 +299,7 @@ func TestVerifyRejectsNonOwnerSigner(t *testing.T) {
 	if code, out := runVerify(t); code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	if s := lastStatus(t, f); s.State != "failure" || s.Description != "unsigned: .factory/rules.json" {
+	if s := lastCheck(t, f); s.Conclusion != "failure" || s.Title != "unsigned: .factory/rules.json" {
 		t.Fatalf("status %+v", s)
 	}
 }
@@ -311,9 +311,10 @@ func TestVerifyUnsignedLabels(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	s := lastStatus(t, f)
-	if s.SHA != tHead || s.State != "failure" || s.Description != "unsigned: .factory/rules.json" {
-		t.Fatalf("status %+v", s)
+	s := lastCheck(t, f)
+	if s.SHA != tHead || s.Conclusion != "failure" || s.Title != "unsigned: .factory/rules.json" ||
+		!strings.Contains(s.Summary, "- `.factory/rules.json`") {
+		t.Fatalf("check run %+v", s)
 	}
 	got := f.Labels[github.Key(tRepo, tPR)]
 	if len(got) != 1 || got[0] != "factory:frame-unsigned" {
@@ -337,12 +338,12 @@ func TestVerifyRenameOutOfFrame(t *testing.T) {
 		pf.payload.Files[0].Before == "" || pf.payload.Files[0].After != "" {
 		t.Fatalf("payload files %+v", pf.payload.Files)
 	}
-	if _, out := runVerify(t); lastStatus(t, f).Description != "unsigned: eslint.config.js" {
-		t.Fatalf("status %+v\n%s", lastStatus(t, f), out)
+	if _, out := runVerify(t); lastCheck(t, f).Title != "unsigned: eslint.config.js" {
+		t.Fatalf("status %+v\n%s", lastCheck(t, f), out)
 	}
 	postSigned(t, f, k.alice, "alice")
 	runVerify(t)
-	if s := lastStatus(t, f); s.State != "success" {
+	if s := lastCheck(t, f); s.Conclusion != "success" {
 		t.Fatalf("status %+v", s)
 	}
 }
@@ -356,10 +357,15 @@ func TestVerifyTruncatesDescription(t *testing.T) {
 	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead}, changes...)
 	useFake(t, f)
 	runVerify(t)
-	s := lastStatus(t, f)
-	if s.State != "failure" || !strings.HasPrefix(s.Description, "unsigned: .factory/") ||
-		utf8.RuneCountInString(s.Description) > 140 || !utf8.ValidString(s.Description) {
-		t.Fatalf("status %+v (%d runes)", s, utf8.RuneCountInString(s.Description))
+	s := lastCheck(t, f)
+	if s.Conclusion != "failure" || !strings.HasPrefix(s.Title, "unsigned: .factory/") ||
+		utf8.RuneCountInString(s.Title) > 140 || !utf8.ValidString(s.Title) {
+		t.Fatalf("status %+v (%d runes)", s, utf8.RuneCountInString(s.Title))
+	}
+	for _, c := range changes {
+		if !strings.Contains(s.Summary, "- `"+c.Path+"`\n") {
+			t.Fatalf("summary lacks %s:\n%s", c.Path, s.Summary)
+		}
 	}
 }
 
@@ -371,7 +377,7 @@ func TestVerifyMissingBaseCodeowners(t *testing.T) {
 	if code == 0 {
 		t.Fatal("want non-zero exit on invalid base CODEOWNERS")
 	}
-	if s := lastStatus(t, f); s.State != "failure" || s.Description != "base CODEOWNERS missing or invalid" {
+	if s := lastCheck(t, f); s.Conclusion != "failure" || s.Title != "base CODEOWNERS missing or invalid" {
 		t.Fatalf("status %+v", s)
 	}
 }
@@ -429,12 +435,12 @@ func TestPayloadBindsModeAndType(t *testing.T) {
 	}
 }
 
-// noSuccess fails the test if any success status was set.
+// noSuccess fails the test if any success check run was created.
 func noSuccess(t *testing.T, f *github.Fake) {
 	t.Helper()
-	for _, s := range f.Statuses {
-		if s.State == "success" {
-			t.Fatalf("success status set: %+v", s)
+	for _, s := range f.CheckRuns {
+		if s.Conclusion == "success" {
+			t.Fatalf("success check run created: %+v", s)
 		}
 	}
 }
@@ -460,7 +466,7 @@ func TestVerifyPRChangedDuringCheck(t *testing.T) {
 				t.Fatalf("exit %d moved=%v: %s", code, moved, out)
 			}
 			noSuccess(t, f)
-			if s := lastStatus(t, f); s.SHA != tHead || s.State != "failure" || s.Description != "PR changed during check; re-run" {
+			if s := lastCheck(t, f); s.SHA != tHead || s.Conclusion != "failure" || s.Title != "PR changed during check; re-run" {
 				t.Fatalf("status %+v", s)
 			}
 		})
@@ -468,7 +474,7 @@ func TestVerifyPRChangedDuringCheck(t *testing.T) {
 }
 
 func TestVerifyAPIErrorsFailClosed(t *testing.T) {
-	for _, method := range []string{"Entry", "FileAt", "Compare", "Comments", "TeamMembers", "AddLabels", "SetStatus"} {
+	for _, method := range []string{"Entry", "FileAt", "Compare", "Comments", "TeamMembers", "AddLabels", "CreateCheckRun"} {
 		t.Run(method, func(t *testing.T) {
 			k := genKeys(t)
 			f := newFakePR(t, signerLine(t, "alice", k.alice))
@@ -486,8 +492,8 @@ func TestVerifyAPIErrorsFailClosed(t *testing.T) {
 				t.Fatalf("exit %d: %s", code, out)
 			}
 			noSuccess(t, f)
-			if method != "SetStatus" {
-				if s := lastStatus(t, f); s.SHA != tHead || s.State != "failure" {
+			if method != "CreateCheckRun" {
+				if s := lastCheck(t, f); s.SHA != tHead || s.Conclusion != "failure" {
 					t.Fatalf("status %+v", s)
 				}
 			}
@@ -513,7 +519,7 @@ func TestVerifyBaseControlFilesMustBeRegular(t *testing.T) {
 	if code, _ := runVerify(t); code != 3 {
 		t.Fatalf("exit %d", code)
 	}
-	if s := lastStatus(t, f); s.State != "failure" || s.Description != "base CODEOWNERS missing or invalid" {
+	if s := lastCheck(t, f); s.Conclusion != "failure" || s.Title != "base CODEOWNERS missing or invalid" {
 		t.Fatalf("status %+v", s)
 	}
 

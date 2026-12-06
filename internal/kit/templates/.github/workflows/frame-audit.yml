@@ -12,9 +12,11 @@ jobs:
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     env:
-      # FACTORY_ORG_TOKEN is only needed when CODEOWNERS frame entries name
-      # teams (@org/team): resolving team membership needs read:org.
-      GITHUB_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN || github.token }}
+      # The Actions app token.
+      GITHUB_TOKEN: ${{ github.token }}
+      # Only needed when CODEOWNERS frame entries name teams (@org/team):
+      # factory uses it solely to resolve team membership, which needs read:org.
+      FACTORY_ORG_TOKEN: ${{ secrets.FACTORY_ORG_TOKEN }}
     steps:
       # TODO(1c): replace with pinned release download
       - uses: actions/setup-go@v5

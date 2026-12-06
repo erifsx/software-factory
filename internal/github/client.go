@@ -42,7 +42,10 @@ type Client interface {
 	FileAt(repo, ref, path string) ([]byte, bool, error)
 	Comments(repo string, n int) ([]string, error)
 	Comment(repo string, n int, body string) error
-	SetStatus(repo, sha, context, state, description string) error // state: success|failure|pending
+	// CreateCheckRun creates a completed check run on sha. conclusion is
+	// success or failure. Only GitHub Apps (such as Actions' GITHUB_TOKEN) can
+	// create check runs, so personal tokens cannot forge one.
+	CreateCheckRun(repo, sha, name, conclusion, title, summary string) error
 	AddLabels(repo string, n int, labels ...string) error
 	// RemoveLabel removes label from the PR; a label that is not present is not an error.
 	RemoveLabel(repo string, n int, label string) error
@@ -69,17 +72,21 @@ type treeEntry struct {
 type restClient struct {
 	api   *api.RESTClient // JSON
 	raw   *api.RESTClient // raw file contents
+	org   *api.RESTClient // team membership (read:org)
 	trees map[string][]treeEntry
 }
 
 // NewClient builds a REST client for github.com. The token comes from
-// $GITHUB_TOKEN, else $GH_TOKEN, else `gh auth token`.
+// $GITHUB_TOKEN, else $GH_TOKEN, else `gh auth token`. $FACTORY_ORG_TOKEN, if
+// set, is used only for team membership lookups (it needs read:org), so check
+// runs are still created with the main token: in Actions, the GitHub App
+// token, since personal tokens cannot create check runs.
 func NewClient() (Client, error) {
 	tok, err := token()
 	if err != nil {
 		return nil, err
 	}
-	return newClient(tok, nil)
+	return newClient(tok, strings.TrimSpace(os.Getenv("FACTORY_ORG_TOKEN")), nil)
 }
 
 func token() (string, error) {
@@ -95,24 +102,32 @@ func token() (string, error) {
 	return "", errors.New("no GitHub token: set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`")
 }
 
-func newClient(tok string, transport http.RoundTripper) (*restClient, error) {
-	opts := func(accept string) api.ClientOptions {
+// newClient builds a client using tok, and orgTok for team lookups when
+// non-empty.
+func newClient(tok, orgTok string, transport http.RoundTripper) (*restClient, error) {
+	opts := func(t, accept string) api.ClientOptions {
 		return api.ClientOptions{
 			Host:      "github.com",
-			AuthToken: tok,
+			AuthToken: t,
 			Transport: transport,
 			Headers:   map[string]string{"Accept": accept},
 		}
 	}
-	j, err := api.NewRESTClient(opts("application/vnd.github+json"))
+	j, err := api.NewRESTClient(opts(tok, "application/vnd.github+json"))
 	if err != nil {
 		return nil, err
 	}
-	r, err := api.NewRESTClient(opts("application/vnd.github.raw+json"))
+	r, err := api.NewRESTClient(opts(tok, "application/vnd.github.raw+json"))
 	if err != nil {
 		return nil, err
 	}
-	return &restClient{api: j, raw: r, trees: map[string][]treeEntry{}}, nil
+	o := j
+	if orgTok != "" {
+		if o, err = api.NewRESTClient(opts(orgTok, "application/vnd.github+json")); err != nil {
+			return nil, err
+		}
+	}
+	return &restClient{api: j, raw: r, org: o, trees: map[string][]treeEntry{}}, nil
 }
 
 func repoPath(repo string) (string, error) {
@@ -373,13 +388,17 @@ func (c *restClient) Comment(repo string, n int, body string) error {
 	return c.api.Post(fmt.Sprintf("%s/issues/%d/comments", rp, n), jsonBody(map[string]string{"body": body}), nil)
 }
 
-func (c *restClient) SetStatus(repo, sha, context, state, description string) error {
+func (c *restClient) CreateCheckRun(repo, sha, name, conclusion, title, summary string) error {
+	if conclusion != "success" && conclusion != "failure" {
+		return fmt.Errorf("invalid check run conclusion %q", conclusion)
+	}
 	rp, err := repoPath(repo)
 	if err != nil {
 		return err
 	}
-	return c.api.Post(rp+"/statuses/"+url.PathEscape(sha), jsonBody(map[string]string{
-		"state": state, "context": context, "description": description,
+	return c.api.Post(rp+"/check-runs", jsonBody(map[string]any{
+		"name": name, "head_sha": sha, "status": "completed", "conclusion": conclusion,
+		"output": map[string]string{"title": title, "summary": summary},
 	}), nil)
 }
 
@@ -421,7 +440,7 @@ func (c *restClient) TeamMembers(team string) ([]string, error) {
 	}
 	ms, err := getAll[struct {
 		Login string `json:"login"`
-	}](c.api, "orgs/"+url.PathEscape(org)+"/teams/"+url.PathEscape(slug)+"/members?per_page=100")
+	}](c.org, "orgs/"+url.PathEscape(org)+"/teams/"+url.PathEscape(slug)+"/members?per_page=100")
 	if err != nil {
 		return nil, err
 	}
