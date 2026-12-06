@@ -32,6 +32,16 @@ func OnePasswordSocket() string {
 	return filepath.Join(home, "Library", "Group Containers", "2BUA8C4S2C.com.1password", "t", "agent.sock")
 }
 
+// SecretiveSocket is the Secretive (macOS Secure Enclave) SSH agent socket
+// path. It returns "" when the home directory cannot be determined.
+func SecretiveSocket() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, "Library", "Containers", "com.maxgoedjen.Secretive.SecretAgent", "Data", "socket.ssh")
+}
+
 // AgentSigner signs through an ssh-agent (1Password, Secretive).
 type AgentSigner struct{ Socket, PubKeyPath string }
 

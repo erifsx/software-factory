@@ -1,0 +1,157 @@
+package github
+
+import (
+	"fmt"
+	"slices"
+
+	"software-factory/internal/gitdiff"
+)
+
+// StatusCall records one SetStatus call.
+type StatusCall struct{ Repo, SHA, Context, State, Description string }
+
+// IssueCall records one OpenIssue call.
+type IssueCall struct {
+	Repo, Title, Body string
+	Labels            []string
+}
+
+// Fake is an in-memory Client for tests. Maps are keyed by Key(repo, n) for
+// PR data and by repo+"@"+ref+":"+path for file contents.
+type Fake struct {
+	PRs        map[string]PR
+	Files      map[string][]gitdiff.Change
+	Contents   map[string][]byte
+	PRComments map[string][]string
+	Labels     map[string][]string
+	Teams      map[string][]string
+	Statuses   []StatusCall
+	Issues     []IssueCall
+	Posted     []string // bodies posted through Comment
+	Calls      []string // method names, in call order
+	Err        map[string]error
+}
+
+// NewFake returns an empty Fake.
+func NewFake() *Fake {
+	return &Fake{
+		PRs:        map[string]PR{},
+		Files:      map[string][]gitdiff.Change{},
+		Contents:   map[string][]byte{},
+		PRComments: map[string][]string{},
+		Labels:     map[string][]string{},
+		Teams:      map[string][]string{},
+		Err:        map[string]error{},
+	}
+}
+
+// Key identifies a PR in the Fake's maps.
+func Key(repo string, n int) string { return fmt.Sprintf("%s#%d", repo, n) }
+
+func contentKey(repo, ref, path string) string { return repo + "@" + ref + ":" + path }
+
+// AddPR sets (or replaces) a PR and its changed files.
+func (f *Fake) AddPR(repo string, pr PR, changes ...gitdiff.Change) {
+	f.PRs[Key(repo, pr.Number)] = pr
+	f.Files[Key(repo, pr.Number)] = changes
+}
+
+// SetFile sets the content of path at ref.
+func (f *Fake) SetFile(repo, ref, path, content string) {
+	f.Contents[contentKey(repo, ref, path)] = []byte(content)
+}
+
+func (f *Fake) call(name string) error {
+	f.Calls = append(f.Calls, name)
+	return f.Err[name]
+}
+
+func (f *Fake) PR(repo string, n int) (PR, error) {
+	if err := f.call("PR"); err != nil {
+		return PR{}, err
+	}
+	pr, ok := f.PRs[Key(repo, n)]
+	if !ok {
+		return PR{}, fmt.Errorf("PR %s not found", Key(repo, n))
+	}
+	return pr, nil
+}
+
+func (f *Fake) PRFiles(repo string, n int) ([]gitdiff.Change, error) {
+	if err := f.call("PRFiles"); err != nil {
+		return nil, err
+	}
+	if _, ok := f.PRs[Key(repo, n)]; !ok {
+		return nil, fmt.Errorf("PR %s not found", Key(repo, n))
+	}
+	return slices.Clone(f.Files[Key(repo, n)]), nil
+}
+
+func (f *Fake) FileAt(repo, ref, path string) ([]byte, bool, error) {
+	if err := f.call("FileAt"); err != nil {
+		return nil, false, err
+	}
+	b, ok := f.Contents[contentKey(repo, ref, path)]
+	return slices.Clone(b), ok, nil
+}
+
+func (f *Fake) Comments(repo string, n int) ([]string, error) {
+	if err := f.call("Comments"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.PRComments[Key(repo, n)]), nil
+}
+
+func (f *Fake) Comment(repo string, n int, body string) error {
+	if err := f.call("Comment"); err != nil {
+		return err
+	}
+	f.Posted = append(f.Posted, body)
+	f.PRComments[Key(repo, n)] = append(f.PRComments[Key(repo, n)], body)
+	return nil
+}
+
+func (f *Fake) SetStatus(repo, sha, context, state, description string) error {
+	if err := f.call("SetStatus"); err != nil {
+		return err
+	}
+	f.Statuses = append(f.Statuses, StatusCall{repo, sha, context, state, description})
+	return nil
+}
+
+func (f *Fake) AddLabels(repo string, n int, labels ...string) error {
+	if err := f.call("AddLabels"); err != nil {
+		return err
+	}
+	k := Key(repo, n)
+	for _, l := range labels {
+		if !slices.Contains(f.Labels[k], l) {
+			f.Labels[k] = append(f.Labels[k], l)
+		}
+	}
+	return nil
+}
+
+func (f *Fake) RemoveLabel(repo string, n int, label string) error {
+	if err := f.call("RemoveLabel"); err != nil {
+		return err
+	}
+	k := Key(repo, n)
+	f.Labels[k] = slices.DeleteFunc(f.Labels[k], func(l string) bool { return l == label })
+	return nil
+}
+
+func (f *Fake) OpenIssue(repo, title, body string, labels ...string) error {
+	if err := f.call("OpenIssue"); err != nil {
+		return err
+	}
+	f.Issues = append(f.Issues, IssueCall{repo, title, body, labels})
+	return nil
+}
+
+func (f *Fake) TeamMembers(team string) ([]string, error) {
+	if err := f.call("TeamMembers"); err != nil {
+		return nil, err
+	}
+	return slices.Clone(f.Teams[team]), nil
+}

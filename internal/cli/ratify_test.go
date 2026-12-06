@@ -1,0 +1,406 @@
+package cli
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"software-factory/internal/gitdiff"
+	"software-factory/internal/github"
+	"software-factory/internal/ratify"
+)
+
+const (
+	tRepo = "acme/widgets"
+	tPR   = 7
+	tBase = "base1"
+	tHead = "head1"
+)
+
+const ratifyOwners = "# factory:frame-begin\n" +
+	"/.github/CODEOWNERS @alice\n" +
+	"/.github/workflows/ @org/platform\n" +
+	"/.factory/ @alice @mallory\n" +
+	"/.claude/settings.json @alice\n" +
+	"/.claude/hooks/ @alice\n" +
+	"/AGENTS.md @alice\n" +
+	"/Makefile @alice\n" +
+	"/eslint.config.js @alice\n" +
+	"# factory:frame-end\n"
+
+type keys struct{ alice, bob, mallory string }
+
+func genKeys(t *testing.T) keys {
+	t.Helper()
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("ssh-keygen not available")
+	}
+	dir := t.TempDir()
+	gen := func(name string) string {
+		p := filepath.Join(dir, name)
+		if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", p).CombinedOutput(); err != nil {
+			t.Fatalf("keygen: %v: %s", err, out)
+		}
+		return p
+	}
+	return keys{alice: gen("alice"), bob: gen("bob"), mallory: gen("mallory")}
+}
+
+func signerLine(t *testing.T, principal, key string) string {
+	t.Helper()
+	pub, err := os.ReadFile(key + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return principal + " " + strings.TrimSpace(string(pub)) + "\n"
+}
+
+// newFakePR builds a fake with PR 7: base has CODEOWNERS, allowed_signers and
+// .factory/rules.json; head modifies rules.json and src/main.go.
+func newFakePR(t *testing.T, allowed string) *github.Fake {
+	t.Helper()
+	f := github.NewFake()
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+		gitdiff.Change{Path: ".factory/rules.json", Status: 'M'},
+		gitdiff.Change{Path: "src/main.go", Status: 'M'},
+	)
+	for _, ref := range []string{tBase, tHead} {
+		f.SetFile(tRepo, ref, ".github/CODEOWNERS", ratifyOwners)
+		f.SetFile(tRepo, ref, ".factory/allowed_signers", allowed)
+		f.SetFile(tRepo, ref, "src/main.go", "package main // "+ref+"\n")
+	}
+	f.SetFile(tRepo, tBase, ".factory/rules.json", `{"v":1}`)
+	f.SetFile(tRepo, tHead, ".factory/rules.json", `{"v":2}`)
+	return f
+}
+
+func useFake(t *testing.T, f *github.Fake) {
+	t.Helper()
+	old := newGitHubClient
+	newGitHubClient = func() (github.Client, error) { return f, nil }
+	t.Cleanup(func() { newGitHubClient = old })
+}
+
+func runFactory(t *testing.T, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	root := NewRoot(&out)
+	root.SetErr(&errb)
+	root.SetArgs(args)
+	if err := root.Execute(); err != nil {
+		var ee *ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("non-exit error: %v", err)
+		}
+		code = ee.Code
+	}
+	return code, out.String(), errb.String()
+}
+
+var codeRE = regexp.MustCompile(`(?m)^code: ([0-9a-f]{8})$`)
+
+func listCode(t *testing.T) string {
+	t.Helper()
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo)
+	if code != 0 {
+		t.Fatalf("list exit %d: %s%s", code, out, errOut)
+	}
+	m := codeRE.FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("no code in output:\n%s", out)
+	}
+	return m[1]
+}
+
+func signArgs(c, key, as string) []string {
+	return []string{"frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "file:" + key, "--as", as}
+}
+
+func lastStatus(t *testing.T, f *github.Fake) github.StatusCall {
+	t.Helper()
+	if len(f.Statuses) == 0 {
+		t.Fatal("no status set")
+	}
+	s := f.Statuses[len(f.Statuses)-1]
+	if s.Repo != tRepo || s.Context != "factory/frame" {
+		t.Fatalf("status %+v", s)
+	}
+	return s
+}
+
+func runVerify(t *testing.T) (int, string) {
+	t.Helper()
+	code, out, errOut := runFactory(t, "frame", "verify", "--pr", "7", "--repo", tRepo)
+	return code, out + errOut
+}
+
+// postSigned posts a ratify comment for the fake's current payload signed by key as principal.
+func postSigned(t *testing.T, f *github.Fake, key, principal string) {
+	t.Helper()
+	pf, err := buildPayload(f, tRepo, tPR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := pf.payload.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := ratify.FileSigner{KeyPath: key}.Sign(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := ratify.FormatComment(ratify.Ratification{Principal: principal, Payload: pf.payload, Sig: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Comment(tRepo, tPR, body); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRatifyListPrintsCode(t *testing.T) {
+	f := newFakePR(t, "")
+	f.SetFile(tRepo, tHead, ".github/CODEOWNERS", strings.Replace(ratifyOwners, "/Makefile @alice\n", "/Makefile @alice\n/src/ @alice\n", 1))
+	useFake(t, f)
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo)
+	if code != 0 {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	for _, want := range []string{".factory/rules.json", "@alice", "@mallory", "https://github.com/acme/widgets/pull/7/files"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+	if !codeRE.MatchString(out) {
+		t.Errorf("no code line:\n%s", out)
+	}
+	if !strings.Contains(out, "newly framed (covered by the CODEOWNERS signature): src/main.go") {
+		t.Errorf("newly framed path not listed:\n%s", out)
+	}
+	if len(f.Posted) != 0 {
+		t.Errorf("list mode posted comments: %v", f.Posted)
+	}
+}
+
+func TestRatifyListNoFrameChanges(t *testing.T) {
+	f := newFakePR(t, "")
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+		gitdiff.Change{Path: "src/main.go", Status: 'M'})
+	useFake(t, f)
+	code, out, _ := runFactory(t, "frame", "ratify", "7", "--repo", tRepo)
+	if code != 0 || !strings.Contains(out, "no frame changes") || codeRE.MatchString(out) {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestRatifySignCodeMismatch(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	useFake(t, f)
+	old := listCode(t)
+	// The PR is pushed again: same frame file, new content.
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: "head2"},
+		gitdiff.Change{Path: ".factory/rules.json", Status: 'M'})
+	f.SetFile(tRepo, "head2", ".factory/rules.json", `{"v":3}`)
+	code, out, errOut := runFactory(t, signArgs(old, k.alice, "alice")...)
+	if code == 0 || !strings.Contains(out+errOut, "frame changed since listing; re-run without --sign") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	if len(f.Posted) != 0 {
+		t.Fatalf("posted despite mismatch: %v", f.Posted)
+	}
+}
+
+func TestRatifySignRefusesUnenrolledKey(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	useFake(t, f)
+	c := listCode(t)
+	code, out, errOut := runFactory(t, signArgs(c, k.bob, "alice")...)
+	if code == 0 || !strings.Contains(out+errOut, "allowed_signers") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	if len(f.Posted) != 0 {
+		t.Fatalf("posted with an unenrolled key: %v", f.Posted)
+	}
+}
+
+func TestVerifySetsSuccess(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	f.Labels[github.Key(tRepo, tPR)] = []string{"factory:frame-unsigned", "keep"}
+	useFake(t, f)
+	c := listCode(t)
+	if code, out, errOut := runFactory(t, signArgs(c, k.alice, "alice")...); code != 0 {
+		t.Fatalf("sign exit %d: %s%s", code, out, errOut)
+	}
+	if len(f.Posted) != 1 {
+		t.Fatalf("want one posted comment, got %d", len(f.Posted))
+	}
+	code, out := runVerify(t)
+	if code != 0 {
+		t.Fatalf("verify exit %d: %s", code, out)
+	}
+	s := lastStatus(t, f)
+	if s.SHA != tHead || s.State != "success" || s.Description != "frame changes ratified" {
+		t.Fatalf("status %+v", s)
+	}
+	if got := f.Labels[github.Key(tRepo, tPR)]; len(got) != 1 || got[0] != "keep" {
+		t.Fatalf("labels %v", got)
+	}
+}
+
+func TestVerifyNoFrameChanges(t *testing.T) {
+	f := newFakePR(t, "")
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+		gitdiff.Change{Path: "src/main.go", Status: 'M'})
+	useFake(t, f)
+	code, out := runVerify(t)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	s := lastStatus(t, f)
+	if s.State != "success" || s.Description != "no frame changes" || s.SHA != tHead {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestVerifyUsesBaseAllowedSigners(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	// The PR enrolls mallory (a listed owner of /.factory/) in its own head.
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+		gitdiff.Change{Path: ".factory/rules.json", Status: 'M'},
+		gitdiff.Change{Path: ".factory/allowed_signers", Status: 'M'})
+	f.SetFile(tRepo, tHead, ".factory/allowed_signers", signerLine(t, "alice", k.alice)+signerLine(t, "mallory", k.mallory))
+	useFake(t, f)
+	postSigned(t, f, k.mallory, "mallory")
+	code, out := runVerify(t)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	s := lastStatus(t, f)
+	if s.State != "failure" || !strings.Contains(s.Description, ".factory/allowed_signers") {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestVerifyRejectsNonOwnerSigner(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice)+signerLine(t, "bob", k.bob))
+	useFake(t, f)
+	postSigned(t, f, k.bob, "bob")
+	if code, out := runVerify(t); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if s := lastStatus(t, f); s.State != "failure" || s.Description != "unsigned: .factory/rules.json" {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestVerifyUnsignedLabels(t *testing.T) {
+	f := newFakePR(t, "")
+	useFake(t, f)
+	code, out := runVerify(t)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	s := lastStatus(t, f)
+	if s.SHA != tHead || s.State != "failure" || s.Description != "unsigned: .factory/rules.json" {
+		t.Fatalf("status %+v", s)
+	}
+	got := f.Labels[github.Key(tRepo, tPR)]
+	if len(got) != 1 || got[0] != "factory:frame-unsigned" {
+		t.Fatalf("labels %v", got)
+	}
+}
+
+func TestVerifyRenameOutOfFrame(t *testing.T) {
+	k := genKeys(t)
+	f := newFakePR(t, signerLine(t, "alice", k.alice))
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+		gitdiff.Change{Path: "tmp.js", OldPath: "eslint.config.js", Status: 'R'})
+	f.SetFile(tRepo, tBase, "eslint.config.js", "export default []\n")
+	f.SetFile(tRepo, tHead, "tmp.js", "export default []\n")
+	useFake(t, f)
+	pf, err := buildPayload(f, tRepo, tPR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pf.payload.Files) != 1 || pf.payload.Files[0].Path != "eslint.config.js" ||
+		pf.payload.Files[0].Before == "" || pf.payload.Files[0].After != "" {
+		t.Fatalf("payload files %+v", pf.payload.Files)
+	}
+	if _, out := runVerify(t); lastStatus(t, f).Description != "unsigned: eslint.config.js" {
+		t.Fatalf("status %+v\n%s", lastStatus(t, f), out)
+	}
+	postSigned(t, f, k.alice, "alice")
+	runVerify(t)
+	if s := lastStatus(t, f); s.State != "success" {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestVerifyTruncatesDescription(t *testing.T) {
+	f := newFakePR(t, "")
+	var changes []gitdiff.Change
+	for i := 0; i < 20; i++ {
+		changes = append(changes, gitdiff.Change{Path: ".factory/a-rather-long-rule-file-name-" + strings.Repeat("é", 5) + string(rune('a'+i)) + ".json", Status: 'A'})
+	}
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead}, changes...)
+	useFake(t, f)
+	runVerify(t)
+	s := lastStatus(t, f)
+	if s.State != "failure" || !strings.HasPrefix(s.Description, "unsigned: .factory/") ||
+		utf8.RuneCountInString(s.Description) > 140 || !utf8.ValidString(s.Description) {
+		t.Fatalf("status %+v (%d runes)", s, utf8.RuneCountInString(s.Description))
+	}
+}
+
+func TestVerifyMissingBaseCodeowners(t *testing.T) {
+	f := newFakePR(t, "")
+	f.SetFile(tRepo, tBase, ".github/CODEOWNERS", "* @alice\n") // no frame markers
+	useFake(t, f)
+	code, _ := runVerify(t)
+	if code == 0 {
+		t.Fatal("want non-zero exit on invalid base CODEOWNERS")
+	}
+	if s := lastStatus(t, f); s.State != "failure" || s.Description != "base CODEOWNERS missing or invalid" {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+func TestParseRemoteRepo(t *testing.T) {
+	for in, want := range map[string]string{
+		"git@github.com:Acme/Widgets.git":        "acme/widgets",
+		"https://github.com/acme/widgets":        "acme/widgets",
+		"https://github.com/acme/widgets.git\n":  "acme/widgets",
+		"ssh://git@github.com/acme/widgets.git":  "acme/widgets",
+		"https://x@github.com/acme/my.repo.git":  "acme/my.repo",
+		"https://gitlab.com/acme/widgets.git":    "",
+		"https://github.com/acme/widgets/extra":  "",
+		"git@github.com.evil.example:acme/w.git": "",
+		"https://github.com.evil.example/acme/w": "",
+		"https://github.com/acme/widgets?x=1":    "",
+		"https://github.com/acme/../widgets.git": "",
+		"git@github.com:acme/widgets":            "acme/widgets",
+		"":                                       "",
+	} {
+		got, err := parseRemoteRepo(in)
+		if want == "" {
+			if err == nil {
+				t.Errorf("%q: want error, got %q", in, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("%q: got %q, %v; want %q", in, got, err, want)
+		}
+	}
+}
