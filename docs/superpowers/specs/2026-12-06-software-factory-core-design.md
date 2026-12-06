@@ -196,6 +196,14 @@ issue + label factory:ready ──► factory:planning ──► factory:buildin
 any phase ──► factory:blocked (comment explains why + what's needed)
 ```
 
+- **Only people with write access can trigger paid work** (owner requirement, 2026-12-06). Agent runs cost money (model APIs and subscriptions), and public repos receive issues, PRs and comments from strangers.
+  - Before claiming an issue, reviewing a PR, or acting on any `/factory` command, label or review event, the daemon checks the actor's permission (`GET /repos/{o}/{r}/collaborators/{user}/permission`). It proceeds only for `write`, `maintain` or `admin`.
+    - "Actor" means the issue or PR author, and also whoever applied the triggering label or wrote the comment.
+    - Anything else is ignored without a reply, so strangers can't use the bot to spam.
+  - Repo settings that `init` prints and `doctor` checks:
+    - Actions approval for fork PRs is set to "all outside collaborators".
+    - The `restrict-prs` workflow auto-closes PRs from non-collaborators.
+    - Kit workflows never call paid services on events from non-writers.
 - **Input.** An issue labelled `factory:ready`. Its body links to an approved spec in `docs/superpowers/specs/`. For small tasks the issue body itself is the spec.
   - Specs are approved by merging a spec PR. That is where the "what" gets reviewed, which is the highest-leverage review.
   - A spec can be written interactively. For example, with Claude Code plus superpowers brainstorming, the owner works with the agent at the keyboard.
