@@ -580,3 +580,36 @@ func TestFrameWorkflowsConcurrency(t *testing.T) {
 		t.Errorf("frame-verify.yml: non-ratify comments may share a PR's group:\n%s", s)
 	}
 }
+
+func TestGitignoreMerge(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old, want string
+		status    string // created, updated or skipped
+	}{
+		"missing":    {old: "\x00", want: ".factory-run/\n", status: "created"},
+		"append":     {old: "node_modules/\n", want: "node_modules/\n.factory-run/\n", status: "updated"},
+		"no newline": {old: "dist", want: "dist\n.factory-run/\n", status: "updated"},
+		"crlf":       {old: "dist\r\n", want: "dist\r\n.factory-run/\r\n", status: "updated"},
+		"present":    {old: "a\n.factory-run/\nb\n", want: "a\n.factory-run/\nb\n", status: "skipped"},
+		"anchored":   {old: "/.factory-run/\n", want: "/.factory-run/\n", status: "skipped"},
+		"empty":      {old: "", want: ".factory-run/\n", status: "updated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.old != "\x00" {
+				write(t, dir, ".gitignore", tc.old)
+			}
+			res := apply(t, dir, Options{Owner: "alice"})
+			got := map[string][]string{"created": res.Created, "updated": res.Updated, "skipped": res.Skipped}
+			if !slices.Contains(got[tc.status], ".gitignore") {
+				t.Fatalf("want .gitignore %s: %+v", tc.status, res)
+			}
+			if s := read(t, dir, ".gitignore"); s != tc.want {
+				t.Fatalf(".gitignore = %q, want %q", s, tc.want)
+			}
+			if res := apply(t, dir, Options{Owner: "alice"}); !slices.Contains(res.Skipped, ".gitignore") {
+				t.Fatalf("second apply: %+v", res)
+			}
+		})
+	}
+}
