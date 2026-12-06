@@ -81,3 +81,5 @@ apply.
 - Name files `YYYY-MM-DD-<topic>.md`.
 - A plan implements a spec. If the spec and the code disagree, raise it in the
   pull request rather than silently diverging.
+
+<!-- Dogfood check: this line is a signed frame change. -->
