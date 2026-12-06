@@ -464,13 +464,14 @@ func newFrameRatifyCmd() *cobra.Command {
 		Use:   "ratify <pr>",
 		Short: "List a PR's frame changes and their code, or sign them with --sign",
 		Long: "List a PR's frame changes, their owners and the ratification code.\n" +
-			"With --sign <code> --signer 1password|mac|op[:op://<vault>/<item>]|file:<path>\n" +
-			"--as <login>, sign the changes and post the signature as a PR comment. Post\n" +
-			"it with your own GitHub account (the one named by --as): a ratification in a\n" +
-			"comment by anyone else is ignored. The 1password and mac signers pick the\n" +
-			"agent key as `factory keys add` does (--key-comment selects among several;\n" +
-			"--pubkey overrides). Unlike in `keys add`, file:<path> is the private key\n" +
-			"path. The op signer fetches the key from a 1Password item with the 1Password\n" +
+			"With --sign <code> --signer 1password|mac|op[:op://<vault>/<item>]|file:<path>,\n" +
+			"sign the changes and post the signature as a PR comment. The signature is\n" +
+			"made as --as <login>, which defaults to the GitHub account that posts it (the\n" +
+			"token's user). A ratification in a comment by anyone else is ignored, so an\n" +
+			"--as that differs from that account is refused before anything is signed.\n" +
+			"The 1password and mac signers pick the agent key as `factory keys add` does\n" +
+			"(--key-comment selects among several; --pubkey overrides). Unlike in\n" +
+			"`keys add`, file:<path> is the private key path. The op signer fetches the key from a 1Password item with the 1Password\n" +
 			"CLI for each signature, signing out before and after, so 1Password asks every\n" +
 			"time: --signer op:op://<vault>/<item>, or bare op to read the item reference\n" +
 			"from $FACTORY_OP_KEY_REF or signing.op_key_ref in\n" +
@@ -499,14 +500,8 @@ func newFrameRatifyCmd() *cobra.Command {
 						return usageErr(cmd, err)
 					}
 				}
-				if sign == "" || signerSpec == "" || as == "" {
-					return usageErr(cmd, errors.New("--sign, --signer and --as are required together"))
-				}
-				var cleanup func()
-				signer, cleanup, err = parseSigner(signerSpec, pubkey, comment)
-				defer cleanup()
-				if err != nil {
-					return usageErr(cmd, err)
+				if sign == "" || signerSpec == "" {
+					return usageErr(cmd, errors.New("--sign and --signer are required together (--signer defaults to signing.signer)"))
 				}
 			}
 			tg, err := resolveTarget(cmd, repoFlag, "")
@@ -517,6 +512,27 @@ func newFrameRatifyCmd() *cobra.Command {
 			client, err := newGitHubClient(tg.host)
 			if err != nil {
 				return fail(cmd, err)
+			}
+			if signing {
+				// Check the posting account before anything is signed, so no
+				// signer prompt is wasted on a ratification that would not count.
+				login, err := client.UserLogin()
+				if err != nil {
+					return fail(cmd, fmt.Errorf("cannot determine your GitHub login; pass --as: %v", err))
+				}
+				if as == "" {
+					as = login
+				} else if !strings.EqualFold(as, login) {
+					return fail(cmd, fmt.Errorf("--as %s doesn't match the GitHub account that would post the ratification (%s); ratifications only count when posted by the signer's own account", as, login))
+				}
+				// The signer is built only now: the 1password and mac signers
+				// talk to the SSH agent when choosing a key.
+				var cleanup func()
+				signer, cleanup, err = parseSigner(signerSpec, pubkey, comment)
+				defer cleanup()
+				if err != nil {
+					return usageErr(cmd, err)
+				}
 			}
 			pf, err := buildPayload(client, repo, n)
 			if err != nil {
@@ -584,7 +600,7 @@ func newFrameRatifyCmd() *cobra.Command {
 	c.Flags().StringVar(&signerSpec, "signer", "", "1password, mac, op:op://<vault>/<item>, op, or file:<private key path> (unlike keys add, where file: names a public key). "+
 		"op fetches the key with the 1Password CLI, so 1Password asks on every signature; the 1password (SSH agent) signer may reuse cached approvals, "+
 		"so prefer op when proof of presence matters. Default: signing.signer from ~/.config/factory/factory.yaml")
-	c.Flags().StringVar(&as, "as", "", "your GitHub login, as enrolled in .factory/allowed_signers")
+	c.Flags().StringVar(&as, "as", "", "your GitHub login, as enrolled in .factory/allowed_signers (default: the token's user, which must match)")
 	c.Flags().StringVar(&pubkey, "pubkey", "", "public key path for the 1password and mac signers (default: the agent's key, as `keys add` picks it)")
 	c.Flags().StringVar(&comment, "key-comment", "", "select the agent key whose comment contains this text (1password and mac signers)")
 	return c
@@ -629,19 +645,35 @@ func evaluatePR(c github.Client, repo string, n int, pf prFrame) (ratify.Status,
 }
 
 // verdict turns evaluatePR into a check run conclusion. The summary is the
-// check run body; for failures it lists every unsigned path.
-func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, err error) {
+// check run body; for failures it lists every unsigned path. st is the
+// evaluation (zero when the PR changes no frame files).
+func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, st ratify.Status, err error) {
 	if len(pf.payload.Files) == 0 {
-		return "success", "no frame changes", "This pull request changes no frame files.", nil
+		return "success", "no frame changes", "This pull request changes no frame files.", st, nil
 	}
-	st, err := evaluatePR(c, repo, n, pf)
+	st, err = evaluatePR(c, repo, n, pf)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", st, err
 	}
 	if st.Ratified {
-		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", nil
+		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", st, nil
 	}
-	return "failure", unsignedDescription(st.Unsigned), unsignedSummary(n, st.Unsigned), nil
+	return "failure", unsignedDescription(st.Unsigned), unsignedSummary(n, st.Unsigned), st, nil
+}
+
+// statusComment builds the sticky status comment for a verdict.
+func statusComment(n int, pf prFrame, st ratify.Status) (statusKind, string, error) {
+	if len(pf.payload.Files) == 0 {
+		return statusNone, noFrameStatusBody(), nil
+	}
+	code, err := pf.payload.Code()
+	if err != nil {
+		return 0, "", err
+	}
+	if st.Ratified {
+		return statusRatified, ratifiedStatusBody(code, st.Signers), nil
+	}
+	return statusUnsigned, unsignedStatusBody(n, code, pf.base, st.Unsigned), nil
 }
 
 // unsignedSummary lists unsigned paths for the check run body, within
@@ -674,7 +706,9 @@ func newFrameVerifyCmd() *cobra.Command {
 		Short: "Set the factory/frame check run of a PR from its ratification comments (CI)",
 		Long: "Evaluate a PR's frame changes against owner signatures, using CODEOWNERS and\n" +
 			".factory/allowed_signers from the base SHA. Creates a factory/frame check run on\n" +
-			"the head SHA and the factory:frame-unsigned label. Exits 0 whatever the verdict;\n" +
+			"the head SHA and the factory:frame-unsigned label, then keeps one status comment\n" +
+			"on the PR up to date (created only when changes are unsigned; a comment failure\n" +
+			"only warns). Exits 0 whatever the verdict;\n" +
 			"exit 3 on internal errors.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
@@ -720,7 +754,7 @@ func newFrameVerifyCmd() *cobra.Command {
 			if m := pf.base.MissingRequired(); len(m) > 0 {
 				return internal(fmt.Errorf("%w: %s", errBaseMissing, strings.Join(m, ", ")))
 			}
-			state, desc, summary, err := verdict(client, repo, n, pf)
+			state, desc, summary, st, err := verdict(client, repo, n, pf)
 			if err != nil {
 				return internal(err)
 			}
@@ -739,6 +773,15 @@ func newFrameVerifyCmd() *cobra.Command {
 				return fail(cmd, fmt.Errorf("creating the %s check run failed: %w", checkName, err))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", state, desc)
+			// The check run is the source of truth; the status comment is a
+			// courtesy, so its failures only warn.
+			kind, body, err := statusComment(n, pf, st)
+			if err == nil {
+				err = upsertStatusComment(client, repo, n, kind, body)
+			}
+			if err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "%s: warning: updating the frame status comment failed: %v\n", cmd.CommandPath(), err)
+			}
 			return nil
 		},
 	}

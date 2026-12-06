@@ -40,9 +40,15 @@ type PR struct {
 
 // Comment is a PR (issue) comment. Author is the login of the user who
 // posted it, as GitHub reports it: unlike anything in Body, it cannot be forged.
+// ID identifies the comment for UpdateComment.
 type Comment struct {
+	ID           int64
 	Author, Body string
 }
+
+// ActionsBot is the login GitHub shows as the author of comments posted with
+// the GitHub Actions token (GITHUB_TOKEN).
+const ActionsBot = "github-actions[bot]"
 
 // Client is the GitHub API surface used by the factory. Repos are "owner/name".
 type Client interface {
@@ -71,6 +77,15 @@ type Client interface {
 	// Comments lists the PR's issue comments, oldest first, with their authors.
 	Comments(repo string, n int) ([]Comment, error)
 	Comment(repo string, n int, body string) error
+	// UpdateComment replaces the body of the issue comment commentID.
+	UpdateComment(repo string, commentID int64, body string) error
+	// UserLogin returns the login of the token's user (GET /user), with no
+	// fallback: for commands a person runs.
+	UserLogin() (string, error)
+	// AuthenticatedLogin returns the login comments posted by this client are
+	// attributed to: UserLogin, or ActionsBot when /user is forbidden inside
+	// GitHub Actions (the Actions token cannot read it).
+	AuthenticatedLogin() (string, error)
 	// CreateCheckRun creates a completed check run on sha. conclusion is
 	// success or failure. Only GitHub Apps (such as Actions' GITHUB_TOKEN) can
 	// create check runs, so personal tokens cannot forge one.
@@ -122,6 +137,7 @@ type restClient struct {
 	raw   rest // raw file contents
 	org   rest // team membership (read:org)
 	trees map[string][]treeEntry
+	env   func(string) string
 }
 
 // NewClient builds a REST client for host. Tokens are scoped to the kind of
@@ -214,7 +230,7 @@ func newClient(host ghhost.Host, tok, orgTok string, transport http.RoundTripper
 			return nil, err
 		}
 	}
-	return &restClient{api: j, raw: r, org: o, trees: map[string][]treeEntry{}}, nil
+	return &restClient{api: j, raw: r, org: o, trees: map[string][]treeEntry{}, env: os.Getenv}, nil
 }
 
 func repoPath(repo string) (string, error) {
@@ -465,6 +481,7 @@ func (c *restClient) Comments(repo string, n int) ([]Comment, error) {
 		return nil, err
 	}
 	cs, err := getAll[struct {
+		ID   int64  `json:"id"`
 		Body string `json:"body"`
 		User struct {
 			Login string `json:"login"`
@@ -475,7 +492,7 @@ func (c *restClient) Comments(repo string, n int) ([]Comment, error) {
 	}
 	out := make([]Comment, len(cs))
 	for i, cm := range cs {
-		out[i] = Comment{Author: cm.User.Login, Body: cm.Body}
+		out[i] = Comment{ID: cm.ID, Author: cm.User.Login, Body: cm.Body}
 	}
 	return out, nil
 }
@@ -491,6 +508,43 @@ func (c *restClient) Comment(repo string, n int, body string) error {
 		return err
 	}
 	return c.api.Post(fmt.Sprintf("%s/issues/%d/comments", rp, n), jsonBody(map[string]string{"body": body}), nil)
+}
+
+func (c *restClient) UpdateComment(repo string, commentID int64, body string) error {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return err
+	}
+	if commentID <= 0 {
+		return fmt.Errorf("invalid comment id %d", commentID)
+	}
+	resp, err := c.api.Request(http.MethodPatch, fmt.Sprintf("%s/issues/comments/%d", rp, commentID), jsonBody(map[string]string{"body": body}))
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func (c *restClient) UserLogin() (string, error) {
+	var u struct {
+		Login string `json:"login"`
+	}
+	if err := c.api.Get("user", &u); err != nil {
+		return "", err
+	}
+	if u.Login == "" {
+		return "", errors.New("GET /user: response lacks a login")
+	}
+	return u.Login, nil
+}
+
+func (c *restClient) AuthenticatedLogin() (string, error) {
+	login, err := c.UserLogin()
+	if isStatus(err, http.StatusForbidden) && c.env("GITHUB_ACTIONS") == "true" {
+		return ActionsBot, nil
+	}
+	return login, err
 }
 
 func (c *restClient) CreateCheckRun(repo, sha, name, conclusion, title, summary string) error {

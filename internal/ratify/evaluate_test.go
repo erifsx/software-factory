@@ -94,8 +94,8 @@ func TestEvaluateTwoOwnersNeedsBoth(t *testing.T) {
 		t.Fatalf("st=%+v err=%v", st, err)
 	}
 	rb := signAs(t, bk, "bob", p)
-	st, err = Evaluate(f, p, []Ratification{ra, rb}, al, teams)
-	if err != nil || !st.Ratified {
+	st, err = Evaluate(f, p, []Ratification{rb, ra}, al, teams)
+	if err != nil || !st.Ratified || !reflect.DeepEqual(st.Signers, []string{"alice", "bob"}) {
 		t.Fatalf("st=%+v err=%v", st, err)
 	}
 	// Bob owns only the workflows path, not .factory/.

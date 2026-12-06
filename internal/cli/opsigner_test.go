@@ -286,3 +286,28 @@ func TestRatifySignOPSignoutFails(t *testing.T) {
 		t.Fatalf("stderr: %s", errOut)
 	}
 }
+
+// An --as that is not the posting account is refused before the signer runs:
+// 1Password is never asked.
+func TestRatifySignAsMismatchRefusedBeforeSigning(t *testing.T) {
+	key := genOPKey(t)
+	log := fakeOP(t, key)
+	f := newFakePR(t, signerLine(t, "alice", key))
+	f.Login = "mallory"
+	useFake(t, f)
+	c := listCode(t)
+	code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "op:op://Work/abc", "--as", "Alice")
+	want := "--as Alice doesn't match the GitHub account that would post the ratification (mallory); ratifications only count when posted by the signer's own account"
+	if code != 3 || !strings.Contains(errOut, want) || len(f.Posted) != 0 {
+		t.Fatalf("exit %d posted %v: %s%s", code, f.Posted, out, errOut)
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(log)
+		t.Fatalf("op was invoked: %q", b)
+	}
+	// Same login in another case is accepted.
+	f.Login = "ALICE"
+	if code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo, "--sign", c, "--signer", "op:op://Work/abc", "--as", "alice"); code != 0 || len(f.Posted) != 1 {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+}
