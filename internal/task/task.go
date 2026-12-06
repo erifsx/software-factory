@@ -5,6 +5,7 @@
 package task
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -193,19 +194,19 @@ func Run(ctx context.Context, o Options, d Deps) (Outcome, error) {
 
 // run carries the state of one execution.
 type run struct {
-	o        Options
-	d        Deps
-	out      *Outcome
-	iss      github.Issue
-	runDir   string
-	scratch  string
-	branch   string
-	base     string
-	kind     agent.SandboxKind
-	runner   sandbox.Runner
-	log      *os.File
-	rec      *record
-	imported bool // refs/heads/<branch> was created in RepoDir by this run
+	o          Options
+	d          Deps
+	out        *Outcome
+	iss        github.Issue
+	runDir     string
+	scratch    string
+	branch     string
+	base       string
+	kind       agent.SandboxKind
+	runner     sandbox.Runner
+	log        *os.File
+	rec        *record
+	quarantine string // bare repo in the run dir that stages imports; "" until made
 }
 
 // record is run.json: the Outcome plus context. Everything is redacted
@@ -354,7 +355,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 
 	// Record the branch tip the agents produced, read through a fetch into
 	// RepoDir (never by running git in the clone).
-	defer r.dropImportRefs()
+	defer r.dropQuarantine()
 	tipSHA, err := r.snapshot(ctx, wt, "implement", true)
 	if err != nil {
 		return err
@@ -375,11 +376,12 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	if after != tipSHA {
 		return errors.New("verify changed the branch; refusing to push")
 	}
-	if err := r.importBranch(ctx, tipSHA); err != nil {
+	// Scan every new object in the quarantine; only a clean tip enters RepoDir.
+	if err := r.scanSecrets(ctx, tipSHA); err != nil {
+		r.dropQuarantine()
 		return err
 	}
-	if err := r.scanSecrets(ctx); err != nil {
-		r.dropBranch()
+	if err := r.importBranch(ctx, tipSHA); err != nil {
 		return err
 	}
 	n, err := git(ctx, o.RepoDir, "rev-list", "--count", "origin/"+r.base+".."+r.branch)
@@ -416,9 +418,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	return nil
 }
 
-func (r *run) importRef(name string) string {
-	return "refs/factory/import/" + r.out.RunID + "/" + name
-}
+func (r *run) importRef(name string) string { return "refs/factory/" + name }
 
 // checkClone refuses a clone whose .git is not a real directory or that
 // borrows objects through alternates.
@@ -435,32 +435,85 @@ func checkClone(clone string) error {
 	return nil
 }
 
+// importFetch is the git config and fetch prefix for every import fetch:
+// hooks and fsmonitor off, object checking on, no tags or submodules.
+func importFetch(src string, refspecs ...string) []string {
+	return append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true",
+		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+		"--", "file://" + src}, refspecs...)
+}
+
+// ensureQuarantine creates <rundir>/import.git, a bare repo that borrows
+// RepoDir's objects through alternates. The agent's objects are fetched
+// there, never straight into RepoDir, so refused content is discarded by
+// deleting the quarantine (git prune cannot drop the packs a checked
+// fetch writes).
+func (r *run) ensureQuarantine(ctx context.Context) (string, error) {
+	if r.quarantine != "" {
+		return r.quarantine, nil
+	}
+	q := filepath.Join(r.runDir, "import.git")
+	if _, err := git(ctx, r.runDir, "init", "--quiet", "--bare", "--", q); err != nil {
+		return "", fmt.Errorf("import quarantine: %w", err)
+	}
+	r.quarantine = q
+	if err := os.Chmod(q, 0o700); err != nil {
+		return "", fmt.Errorf("import quarantine: %w", err)
+	}
+	common, err := git(ctx, r.o.RepoDir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", fmt.Errorf("import quarantine: %w", err)
+	}
+	alt := filepath.Join(q, "objects", "info", "alternates")
+	if err := os.WriteFile(alt, []byte(filepath.Join(strings.TrimSpace(common), "objects")+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("import quarantine: %w", err)
+	}
+	if _, err := git(ctx, q, "config", "core.hooksPath", "/dev/null"); err != nil {
+		return "", fmt.Errorf("import quarantine: %w", err)
+	}
+	return q, nil
+}
+
+// dropQuarantine deletes the quarantine repo and everything fetched into it.
+func (r *run) dropQuarantine() {
+	if r.quarantine == "" {
+		return
+	}
+	if err := removeTree(r.quarantine); err != nil {
+		r.warn(fmt.Sprintf("import quarantine %s was not removed: %v", r.quarantine, err))
+		return
+	}
+	r.logf("removed the import quarantine %s", r.quarantine)
+	r.quarantine = ""
+}
+
 // snapshot fetches the clone's branch (and, with checkHead, its HEAD) into
-// temporary refs in RepoDir and returns the branch tip. With checkHead the
-// clone's HEAD must be the branch tip. Git runs only in RepoDir, with hooks
-// and fsmonitor off and object checking on; the clone is only a fetch source.
+// the quarantine and returns the branch tip. With checkHead the clone's HEAD
+// must be the branch tip. Git never runs with the clone as its repository;
+// the clone is only a fetch source.
 func (r *run) snapshot(ctx context.Context, clone, label string, checkHead bool) (string, error) {
 	if err := checkClone(clone); err != nil {
 		return "", err
 	}
-	branchRef, tmp := "refs/heads/"+r.branch, r.importRef(label)
-	refspecs := []string{"+" + branchRef + ":" + tmp}
+	q, err := r.ensureQuarantine(ctx)
+	if err != nil {
+		return "", err
+	}
+	tmp := r.importRef(label)
+	refspecs := []string{"+refs/heads/" + r.branch + ":" + tmp}
 	if checkHead {
 		refspecs = append(refspecs, "+HEAD:"+r.importRef(label+"-head"))
 	}
-	args := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true",
-		"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-		"--", "file://" + clone}, refspecs...)
-	if _, err := git(ctx, r.o.RepoDir, args...); err != nil {
+	if _, err := git(ctx, q, importFetch(clone, refspecs...)...); err != nil {
 		return "", fmt.Errorf("import %s from the task clone: %w", r.branch, err)
 	}
-	tip, err := revParse(ctx, r.o.RepoDir, tmp)
+	tip, err := revParse(ctx, q, tmp)
 	if err != nil {
 		return "", err
 	}
 	if checkHead {
-		head, err := revParse(ctx, r.o.RepoDir, r.importRef(label+"-head"))
+		head, err := revParse(ctx, q, r.importRef(label+"-head"))
 		if err != nil {
 			return "", err
 		}
@@ -479,60 +532,110 @@ func revParse(ctx context.Context, repoDir, ref string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// importBranch creates RepoDir's refs/heads/<branch> at sha; the branch
-// must not exist yet.
+// importBranch fetches the scanned sha from the quarantine into RepoDir's
+// refs/heads/<branch>, which must not exist yet.
 func (r *run) importBranch(ctx context.Context, sha string) error {
 	if exists, err := branchExists(ctx, r.o.RepoDir, r.branch); err != nil {
 		return err
 	} else if exists {
 		return fmt.Errorf("import: branch %s already exists in %s; refusing to overwrite it", r.branch, r.o.RepoDir)
 	}
-	// An empty old value makes update-ref fail if the ref appeared meanwhile.
-	if _, err := git(ctx, r.o.RepoDir, "update-ref", "refs/heads/"+r.branch, sha, ""); err != nil {
+	accepted := r.importRef("accepted")
+	if _, err := git(ctx, r.quarantine, "update-ref", accepted, sha); err != nil {
 		return fmt.Errorf("import: %w", err)
 	}
-	r.imported = true
+	branchRef := "refs/heads/" + r.branch
+	if _, err := git(ctx, r.o.RepoDir, importFetch(r.quarantine, accepted+":"+branchRef)...); err != nil {
+		return fmt.Errorf("import %s: %w", r.branch, err)
+	}
+	if got, err := revParse(ctx, r.o.RepoDir, branchRef); err != nil || got != sha {
+		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", branchRef)
+		return fmt.Errorf("import: %s is not at the scanned commit %s", r.branch, sha)
+	}
 	r.logf("imported %s at %s from the task clone", r.branch, sha)
 	return nil
 }
 
-// dropBranch deletes the branch importBranch created.
-func (r *run) dropBranch() {
-	if r.imported {
-		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", "refs/heads/"+r.branch)
-		r.imported = false
-		r.logf("deleted the imported branch %s from %s", r.branch, r.o.RepoDir)
-	}
-}
-
-func (r *run) dropImportRefs() {
-	out, err := git(context.Background(), r.o.RepoDir, "for-each-ref", "--format=%(refname)", "refs/factory/import/"+r.out.RunID+"/")
+// scanSecrets refuses a branch in which any new object holds a registered
+// secret value: every blob's full content, every commit's raw text
+// (message and identities), every tree's entry names and every path
+// rev-list prints, for all objects in origin/<base>..tip, read from the
+// quarantine. A secret
+// committed and later deleted or renamed away is still caught. Objects are
+// read with cat-file --batch (no filters, textconv or external drivers).
+func (r *run) scanSecrets(ctx context.Context, tip string) error {
+	refused := errors.New("a registered secret appears in the branch; refusing to push")
+	base, err := revParse(ctx, r.o.RepoDir, "origin/"+r.base)
 	if err != nil {
-		return
+		return fmt.Errorf("secret scan: %w", err)
 	}
-	for _, ref := range strings.Fields(out) {
-		_, _ = git(context.Background(), r.o.RepoDir, "update-ref", "-d", ref)
+	list, err := git(ctx, r.quarantine, "rev-list", "--objects", tip, "^"+base)
+	if err != nil {
+		return fmt.Errorf("secret scan: %w", err)
 	}
-}
-
-// scanSecrets refuses a branch whose diff, file names, commit messages or
-// identities hold a registered secret value.
-func (r *run) scanSecrets(ctx context.Context) error {
-	rng := "origin/" + r.base + ".." + r.branch
-	for _, args := range [][]string{
-		{"-c", "core.quotepath=false", "diff", "-U0", "--text", "--no-ext-diff", "--no-textconv", "--no-color", rng},
-		{"log", "--no-color", "--format=%an%n%ae%n%cn%n%ce%n%B", rng},
-		{"diff", "--name-only", "-z", "--no-color", rng},
-	} {
-		out, err := git(ctx, r.o.RepoDir, args...)
-		if err != nil {
-			return fmt.Errorf("secret scan: %w", err)
+	var shas bytes.Buffer
+	n := 0
+	for _, line := range strings.Split(list, "\n") {
+		if line == "" {
+			continue
 		}
-		if r.d.Red.Contains(out) {
-			return errors.New("a registered secret appears in the branch; refusing to push")
+		sha, path, _ := strings.Cut(line, " ")
+		if r.d.Red.Contains(path) {
+			return refused
 		}
+		shas.WriteString(sha + "\n")
+		n++
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", r.quarantine, "cat-file", "--batch")
+	cmd.Stdin = &shas
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("secret scan: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("secret scan: %w", err)
+	}
+	hit, scanErr := scanBatch(bufio.NewReader(stdout), n, r.d.Red.Contains)
+	_, _ = io.Copy(io.Discard, stdout)
+	waitErr := cmd.Wait()
+	switch {
+	case hit:
+		return refused
+	case scanErr != nil:
+		return fmt.Errorf("secret scan: %w", scanErr)
+	case waitErr != nil:
+		return fmt.Errorf("secret scan: git cat-file: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return nil
+}
+
+// scanBatch reads n objects of `git cat-file --batch` output and reports
+// whether contains matched any object's content.
+func scanBatch(br *bufio.Reader, n int, contains func(string) bool) (bool, error) {
+	for i := 0; i < n; i++ {
+		header, err := br.ReadString('\n')
+		if err != nil {
+			return false, fmt.Errorf("cat-file: %w", err)
+		}
+		f := strings.Fields(header)
+		if len(f) != 3 {
+			return false, fmt.Errorf("cat-file: unexpected header %q", strings.TrimSpace(header))
+		}
+		size, err := strconv.ParseInt(f[2], 10, 64)
+		if err != nil || size < 0 {
+			return false, fmt.Errorf("cat-file: bad size in %q", strings.TrimSpace(header))
+		}
+		body := make([]byte, size+1) // content plus the trailing newline
+		if _, err := io.ReadFull(br, body); err != nil {
+			return false, fmt.Errorf("cat-file: %w", err)
+		}
+		if contains(string(body[:size])) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // agentPhase runs one agent phase with its own redacted log file.

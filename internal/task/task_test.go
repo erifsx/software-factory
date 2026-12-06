@@ -775,6 +775,20 @@ func TestTaskSecretInBranchRefused(t *testing.T) {
 			tgit(t, wt, "commit", "-q", "-m", "leak "+secret)
 		},
 		"filename": func(t *testing.T, wt, secret string) { commitIn(t, wt, "f-"+secret+".txt", "x\n") },
+		"added then deleted": func(t *testing.T, wt, secret string) {
+			commitIn(t, wt, "cfg.txt", "token="+secret+"\n")
+			commitIn(t, wt, "cfg.txt", "token=redacted\n")
+		},
+		"path renamed away": func(t *testing.T, wt, secret string) {
+			commitIn(t, wt, "d-"+secret+"/f.txt", "x\n")
+			tgit(t, wt, "mv", "d-"+secret, "clean")
+			tgit(t, wt, "commit", "-q", "-m", "rename")
+		},
+		"author identity": func(t *testing.T, wt, secret string) {
+			put(t, wt, "a.txt", "a\n")
+			tgit(t, wt, "add", "-A")
+			tgit(t, wt, "-c", "user.name="+secret, "commit", "-q", "--author", secret+" <a@b.c>", "-m", "x")
+		},
 	}
 	for name, leak := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -788,8 +802,38 @@ func TestTaskSecretInBranchRefused(t *testing.T) {
 				t.Fatalf("err %v", err)
 			}
 			h.assertNotPushed()
+			// The quarantine is gone, and no object holding the secret ever
+			// reached RepoDir.
+			if _, err := os.Lstat(filepath.Join(h.stateDir, "factory", "runs", runIDOf(t, h), "import.git")); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("quarantine left behind: %v", err)
+			}
+			if strings.Contains(catAll(t, h.repoDir), agentSecret) {
+				t.Error("secret object left in RepoDir")
+			}
 		})
 	}
+}
+
+// runIDOf returns the only run id under the harness state dir.
+func runIDOf(t *testing.T, h *harness) string {
+	t.Helper()
+	es, err := os.ReadDir(filepath.Join(h.stateDir, "factory", "runs"))
+	if err != nil || len(es) != 1 {
+		t.Fatalf("runs: %v %v", es, err)
+	}
+	return es[0].Name()
+}
+
+// catAll returns the content of every object in repo's object store,
+// reachable or not.
+func catAll(t *testing.T, repo string) string {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repo, "cat-file", "--batch-all-objects", "--batch")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }
 
 func TestTaskVerifyChangesBranch(t *testing.T) {
