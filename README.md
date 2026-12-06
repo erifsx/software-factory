@@ -17,7 +17,7 @@ A factory-in-a-box for building software with AI coding agents.
 | `factory frame audit` | Runs after a merge. It opens an issue if an unsigned frame change ever lands, including through direct pushes and force-pushes. |
 | `factory keys add` | Enrolls a signing key from any of the same signers (`op:` reads the item's public key with `op read`). |
 | `factory doctor` | Checks your tools, signers, config, agent adapters and credentials, and whether GitHub can actually block merges on this repo. |
-| `factory task <issue>` | Runs one issue through a coding agent (`--agent claude\|codex\|opencode\|bob`) in a Docker sandbox and opens a draft PR. The issue author must have write access and the issue needs a `## Acceptance criteria` checklist. `--sandbox host` is an explicit opt-in with no filesystem isolation. Agents never get GitHub credentials; the host pushes and opens the PR. Exit 0 PR created, 2 blocked, 3 refused or error. |
+| `factory task <issue>` | Runs one issue through a coding agent (`--agent claude\|codex\|opencode`; bob is not in the agent image yet) in a Docker sandbox and opens a draft PR. The issue author must have write access, the issue needs a `## Acceptance criteria` checklist, and `--repo-dir` must be a clone of the target repo. In the container sandbox agents never get GitHub credentials; the host pushes and opens the PR. `--sandbox host` is for development only: it has no filesystem isolation, so the agent can reach whatever you can (including your GitHub credentials), and its tools are limited (claude may only edit files and run `git` and `make`; codex runs `--full-auto`). Exit 0 PR created, 2 blocked, 3 refused or error. |
 
 Signing for a frame change should prove a person is present. The `1password` SSH-agent signer may reuse a cached approval, so an agent session on the same machine could sign without a prompt. Prefer `op`: it signs out of the 1Password CLI, reads the private key into memory only, loads it into a private, short-lived `ssh-agent`, signs and signs out again, so 1Password asks on every signature.
 
@@ -41,7 +41,7 @@ agents:
   bob:      { env: { BOBSHELL_API_KEY: op://<vault>/<item>/<field> } }
 ```
 
-Run `factory doctor --build-images` once to build the agent image. Run logs and worktrees live under `$XDG_STATE_HOME/factory` (default `~/.local/state/factory`).
+Run `factory doctor --build-images` once to build the agent image; it includes a pinned `factory`, so the repo's Claude Code hooks work inside the container. Run logs and worktrees live under `$XDG_STATE_HOME/factory` (default `~/.local/state/factory`).
 
 Supports github.com, GitHub Enterprise Cloud (`*.ghe.com`) and GitHub Enterprise Server.
 

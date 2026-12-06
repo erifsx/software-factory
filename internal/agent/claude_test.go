@@ -13,9 +13,9 @@ func TestCommandsClaude(t *testing.T) {
 		{"container full", Request{Prompt: "P", MaxTurns: 7, MaxCostUSD: 2.5, Model: "opus", Sandbox: SandboxContainer},
 			[]string{"claude", "-p", "--output-format", "json", "--dangerously-skip-permissions", "--no-session-persistence", "--max-turns", "7", "--max-budget-usd", "2.5", "--model", "opus", "P"}},
 		{"host", Request{Prompt: "P", MaxTurns: 7, MaxCostUSD: 1, Model: "sonnet", Sandbox: SandboxHost},
-			[]string{"claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--no-session-persistence", "--max-turns", "7", "--max-budget-usd", "1", "--model", "sonnet", "P"}},
+			[]string{"claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash(git *)", "Bash(make *)", "--no-session-persistence", "--max-turns", "7", "--max-budget-usd", "1", "--model", "sonnet", "P"}},
 		{"unset sandbox is host", Request{Prompt: "P", MaxTurns: 1},
-			[]string{"claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--no-session-persistence", "--max-turns", "1", "P"}},
+			[]string{"claude", "-p", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash(git *)", "Bash(make *)", "--no-session-persistence", "--max-turns", "1", "P"}},
 	})
 }
 

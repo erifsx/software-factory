@@ -36,8 +36,9 @@ func newTaskCmd() *cobra.Command {
 		Short: "Run one GitHub issue through a coding agent and open a draft pull request",
 		Long: "Plan and implement an issue in a sandboxed worktree, verify it, push the branch\n" +
 			"from this machine and open a draft pull request. The agent never sees GitHub\n" +
-			"credentials. --sandbox defaults to container; host is an explicit opt-in with\n" +
-			"no filesystem isolation.\n" +
+			"credentials. --sandbox defaults to container. --sandbox host is for development\n" +
+			"only: it has no filesystem isolation, the agent runs with your environment's\n" +
+			"access, and its tools are limited (claude: edits, git and make only).\n" +
 			"Exit code 0 when a PR is created, 2 when the agent is blocked, 3 on refusal or error.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
@@ -54,6 +55,9 @@ func newTaskCmd() *cobra.Command {
 			}
 			if agentName != "" && !contains(agent.Names, agentName) {
 				return usageErr(cmd, fmt.Errorf("unknown agent %q (want one of %s)", agentName, strings.Join(agent.Names, ", ")))
+			}
+			if agentName == "bob" {
+				return usageErr(cmd, errors.New(task.BobUnavailable))
 			}
 			if sandboxKind != "container" && sandboxKind != "host" {
 				return usageErr(cmd, fmt.Errorf("unknown sandbox %q (want container or host)", sandboxKind))
@@ -136,7 +140,7 @@ func newTaskCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVar(&agentName, "agent", "", "agent to use: "+strings.Join(agent.Names, ", ")+" (default: agents.implementer.default)")
-	c.Flags().StringVar(&sandboxKind, "sandbox", "container", "sandbox: container, or host (no filesystem isolation)")
+	c.Flags().StringVar(&sandboxKind, "sandbox", "container", "sandbox: container, or host (development only: no filesystem isolation, limited tools)")
 	c.Flags().StringVar(&repoFlag, "repo", "", "repository owner/name (default: $GITHUB_REPOSITORY or the origin remote of --repo-dir)")
 	c.Flags().StringVar(&repoDir, "repo-dir", "", "local clone of the repository (default: current directory)")
 	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })

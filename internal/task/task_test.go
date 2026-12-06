@@ -660,9 +660,9 @@ func TestTaskSettingsFromBase(t *testing.T) {
 
 func TestTaskAgentNotEnabled(t *testing.T) {
 	h := newHarness(t, goodBody)
-	h.opts.Agent = "bob"
+	h.opts.Agent = "opencode"
 	_, err := h.run()
-	if err == nil || !strings.Contains(err.Error(), `agent "bob" is not enabled`) {
+	if err == nil || !strings.Contains(err.Error(), `agent "opencode" is not enabled`) {
 		t.Fatalf("err %v", err)
 	}
 	if len(h.runner.specs) != 0 || h.opCalls != 0 {
@@ -1089,4 +1089,30 @@ func TestTaskAgentTextIsStripped(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 	assertNoControl(t, "verify error", err.Error())
+}
+
+// setOriginConfig commits config as .factory/config.yaml on origin/main.
+func (h *harness) setOriginConfig(config string) {
+	t := h.t
+	t.Helper()
+	put(t, h.repoDir, ".factory/config.yaml", config)
+	tgit(t, h.repoDir, "commit", "-q", "-am", "config")
+	tgit(t, h.repoDir, "push", "-q", "origin", "main")
+}
+
+func TestTaskBobUnavailable(t *testing.T) {
+	const want = "bob is not available in the factory-agent image yet; choose claude, codex or opencode"
+	h := newHarness(t, goodBody)
+	h.opts.Agent = "bob"
+	if _, err := h.run(); err == nil || err.Error() != want {
+		t.Fatalf("err %v", err)
+	}
+	h.assertNothingStarted()
+
+	h = newHarness(t, goodBody)
+	h.setOriginConfig(strings.Replace(strings.Replace(repoConfig, "default: claude", "default: bob", 1), "[claude, codex]", "[claude, codex, bob]", 1))
+	if _, err := h.run(); err == nil || err.Error() != want {
+		t.Fatalf("configured bob: err %v", err)
+	}
+	h.assertNothingStarted()
 }

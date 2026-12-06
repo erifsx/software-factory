@@ -99,6 +99,9 @@ const (
 	hostWarning = "host sandbox: no filesystem isolation"
 )
 
+// BobUnavailable is the refusal for bob, which the agent image lacks.
+const BobUnavailable = "bob is not available in the factory-agent image yet; choose claude, codex or opencode"
+
 // Run executes the task. Refusals (writer gate, acceptance criteria, an
 // existing branch) return an error before anything is created. After the
 // worktree exists, errors keep it and name its path. The scratch dir is
@@ -237,40 +240,27 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		"+refs/heads/"+r.base+":refs/remotes/origin/"+r.base); err != nil {
 		return fmt.Errorf("fetch origin %s: %w", r.base, err)
 	}
-	// A standalone clone (no linked worktree), so the container sees a
-	// self-contained repo; it starts at the freshly fetched origin/<base>.
-	if err := worktree.Create(o.RepoDir, wt, r.branch, r.base); err != nil {
-		return err
-	}
-	r.out.Worktree = wt
-
-	// Settings come from the fresh worktree (the base commit), read once,
-	// before any agent runs.
-	cfg, err := config.Load(wt)
+	// Settings come from the base commit (origin/<base>, just fetched), read
+	// once, before any agent runs. The agent and its credential settings are
+	// checked before the clone exists.
+	cfg, err := baseConfig(ctx, o.RepoDir, r.base)
 	if err != nil {
 		return err
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf(".factory/config.yaml: %w", err)
 	}
-	envTpl, err := readConfined(wt, envTplPath)
-	if err != nil {
-		return err
-	}
-	promptsBase := filepath.Join(r.runDir, "prompts-base")
-	if err := copyPrompts(wt, promptsBase); err != nil {
-		return err
-	}
 	if strings.TrimSpace(cfg.Verify.Command) == "" {
 		return errors.New(".factory/config.yaml: verify.command is empty")
 	}
-
-	// Agent and credentials.
 	name := o.Agent
 	if name == "" {
 		name = cfg.Agents.Implementer.Default
 	}
 	r.rec.Agent = name
+	if name == "bob" {
+		return errors.New(BobUnavailable)
+	}
 	if !slices.Contains(cfg.Agents.Enabled, name) {
 		return fmt.Errorf("agent %q is not enabled in .factory/config.yaml (agents.enabled: %s)", name, strings.Join(cfg.Agents.Enabled, ", "))
 	}
@@ -289,6 +279,25 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	if !ok || len(ac.Env) == 0 {
 		return fmt.Errorf("agent %s has no credentials: add agents.%s.env (op:// references) to the user config ~/.config/factory/factory.yaml", name, name)
 	}
+
+	// A standalone clone (no linked worktree), so the container sees a
+	// self-contained repo; it starts at the freshly fetched origin/<base>.
+	if err := worktree.Create(o.RepoDir, wt, r.branch, r.base); err != nil {
+		return err
+	}
+	r.out.Worktree = wt
+
+	envTpl, err := readConfined(wt, envTplPath)
+	if err != nil {
+		return err
+	}
+	promptsBase := filepath.Join(r.runDir, "prompts-base")
+	if err := copyPrompts(wt, promptsBase); err != nil {
+		return err
+	}
+
+	// Credentials are resolved only now, after the writer gate and the
+	// checks above.
 	agentEnv, err := d.Creds.ResolveEnv(ctx, ac.Env)
 	if err != nil {
 		return fmt.Errorf("agent %s credentials: %w", name, err)
@@ -417,6 +426,19 @@ func (r *run) execute(ctx context.Context, wt string) error {
 	r.out.PR = pr
 	r.logf("opened draft PR #%d; worktree kept at %s", pr, wt)
 	return nil
+}
+
+// baseConfig reads .factory/config.yaml from origin/<base> in repoDir.
+func baseConfig(ctx context.Context, repoDir, base string) (*config.Config, error) {
+	rev := "refs/remotes/origin/" + base + ":.factory/config.yaml"
+	if _, err := git(ctx, repoDir, "cat-file", "-e", rev); err != nil {
+		return nil, fmt.Errorf(`.factory/config.yaml not found on origin/%s; run "factory init"`, base)
+	}
+	data, err := git(ctx, repoDir, "cat-file", "blob", rev)
+	if err != nil {
+		return nil, fmt.Errorf("read .factory/config.yaml from origin/%s: %w", base, err)
+	}
+	return config.Parse([]byte(data))
 }
 
 func (r *run) importRef(name string) string { return "refs/factory/" + name }

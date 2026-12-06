@@ -131,6 +131,11 @@ func Load(repoRoot string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return Parse(data)
+}
+
+// Parse reads config.yaml content over the defaults, as Load does.
+func Parse(data []byte) (*Config, error) {
 	c := Default()
 	// Unset panel and implementer follow the effective Enabled list.
 	c.Review.Panel = nil

@@ -214,3 +214,25 @@ func TestTaskRepoMustMatchOrigin(t *testing.T) {
 		t.Fatalf("repo %q", got.Repo)
 	}
 }
+
+func TestTaskBobRefusedEarly(t *testing.T) {
+	fakeTask(t, task.Outcome{PR: 1}, nil)
+	called := false
+	taskRun = func(context.Context, task.Options, task.Deps) (task.Outcome, error) {
+		called = true
+		return task.Outcome{}, nil
+	}
+	ensureImage = func(context.Context, string, bool) error { called = true; return nil }
+	dir := gitRepo(t, "https://github.com/a/b.git")
+	code, _, se := runFactory(t, "task", "3", "--agent", "bob", "--repo-dir", dir)
+	if code != 3 || called || !strings.Contains(se, task.BobUnavailable) {
+		t.Fatalf("code %d called %v %q", code, called, se)
+	}
+}
+
+func TestTaskSandboxHelpSaysDevelopmentOnly(t *testing.T) {
+	_, so, _ := runFactory(t, "task", "--help")
+	if !strings.Contains(so, "development only") {
+		t.Fatalf("help:\n%s", so)
+	}
+}

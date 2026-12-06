@@ -11,14 +11,16 @@ type Claude struct{}
 func (Claude) Name() string { return "claude" }
 
 // Command implements Agent. --dangerously-skip-permissions is used only in
-// the container; on the host edits are auto-accepted and everything else
-// is denied.
+// the container. On the host (development only) edits are auto-accepted,
+// git and make commands are allowed so the agent can commit and verify, and
+// everything else is denied. --allowedTools takes a variadic list, so the
+// next flag must follow it to end the list before the prompt.
 func (Claude) Command(r Request) []string {
 	a := []string{"claude", "-p", "--output-format", "json"}
 	if r.Sandbox == SandboxContainer {
 		a = append(a, "--dangerously-skip-permissions")
 	} else {
-		a = append(a, "--permission-mode", "acceptEdits")
+		a = append(a, "--permission-mode", "acceptEdits", "--allowedTools", "Bash(git *)", "Bash(make *)")
 	}
 	a = append(a, "--no-session-persistence")
 	if r.MaxTurns > 0 {

@@ -11,6 +11,7 @@ import (
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
+	"github.com/erifsx/software-factory/internal/sandbox"
 	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
@@ -90,7 +91,8 @@ func TestHealthy(t *testing.T) {
 	env, cfg := healthy(t)
 	rs := Run(env, cfg)
 	for _, r := range rs {
-		if r.Status != OK {
+		// bob is enabled by default but cannot run in the image yet.
+		if r.Status != OK && r.Name != "adapter bob" {
 			t.Errorf("%s: %v %s", r.Name, r.Status, r.Detail)
 		}
 	}
@@ -402,7 +404,8 @@ func TestDockerImageCheck(t *testing.T) {
 		return "OpenSSH_10.3p1", nil
 	}
 	r := find(t, Run(env, cfg), "docker image")
-	if r.Status != Warn || r.Fix != "factory doctor --build-images" {
+	if r.Status != Warn || r.Fix != "factory doctor --build-images" ||
+		!strings.Contains(r.Detail, sandbox.ImageTag) || !strings.Contains(r.Detail, "factory "+sandbox.FactoryVersion) {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -419,11 +422,11 @@ func TestAdapterLines(t *testing.T) {
 	if r := find(t, rs, "adapter claude"); r.Status != OK || !strings.Contains(r.Detail, "--output-format") {
 		t.Fatalf("%+v", r)
 	}
-	if r := find(t, rs, "adapter bob"); r.Status != OK || !strings.Contains(r.Detail, "bob run") {
+	if r := find(t, rs, "adapter bob"); r.Status != Warn || r.Detail != "detected v2 on host; not available for factory task (not in image)" {
 		t.Fatalf("%+v", r)
 	}
 	env.Run = func(name string, args ...string) (string, error) { return "no subcommands", nil }
-	if r := find(t, Run(env, cfg), "adapter bob"); !strings.Contains(r.Detail, "bob -p") {
+	if r := find(t, Run(env, cfg), "adapter bob"); r.Detail != "detected v1 on host; not available for factory task (not in image)" {
 		t.Fatalf("%+v", r)
 	}
 }

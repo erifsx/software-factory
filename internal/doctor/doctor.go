@@ -125,9 +125,9 @@ func Run(env Env, cfg *config.Config) []Result {
 	} else {
 		add("docker", OK, "daemon reachable", "")
 		if _, err := env.Run("docker", "image", "inspect", sandbox.ImageTag); err != nil {
-			add("docker image", Warn, sandbox.ImageTag+" not built", "factory doctor --build-images")
+			add("docker image", Warn, sandbox.ImageTag+" (factory "+sandbox.FactoryVersion+") not built", "factory doctor --build-images")
 		} else {
-			add("docker image", OK, sandbox.ImageTag+" present", "")
+			add("docker image", OK, sandbox.ImageTag+" (factory "+sandbox.FactoryVersion+") present", "")
 		}
 	}
 
@@ -174,15 +174,20 @@ func Run(env Env, cfg *config.Config) []Result {
 }
 
 // adapterCheck reports the flag set the agent adapter uses. For bob it asks
-// `bob --help` which form the installed CLI has.
+// `bob --help` which form the installed CLI has; bob is not in the agent
+// image, so factory task cannot use it yet.
 func adapterCheck(env Env, name string) Result {
 	rname := "adapter " + name
-	var ag agent.Agent
-	var err error
 	if name == "bob" {
 		help, _ := env.Run("bob", "--help")
-		ag = agent.DetectBob(help)
-	} else if ag, err = agent.Get(name); err != nil {
+		form := "v2"
+		if agent.DetectBob(help).V1 {
+			form = "v1"
+		}
+		return Result{rname, Warn, "detected " + form + " on host; not available for factory task (not in image)", ""}
+	}
+	ag, err := agent.Get(name)
+	if err != nil {
 		return Result{rname, Warn, err.Error(), ""}
 	}
 	const marker = "\x00prompt\x00"
@@ -193,15 +198,7 @@ func adapterCheck(env Env, name string) Result {
 			parts = append(parts, a)
 		}
 	}
-	detail := strings.Join(parts, " ") + " <prompt>"
-	if b, ok := ag.(agent.Bob); ok {
-		form := "bob run (v2)"
-		if b.V1 {
-			form = "bob -p (v1)"
-		}
-		detail = form + ": " + detail
-	}
-	return Result{rname, OK, detail, ""}
+	return Result{rname, OK, strings.Join(parts, " ") + " <prompt>", ""}
 }
 
 // credentialsCheck warns when the user config has no env for an agent, since

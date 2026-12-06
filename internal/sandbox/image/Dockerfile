@@ -1,4 +1,4 @@
-# factory-agent:1b - the image coding agents run in. It holds no secrets; the
+# factory-agent:1b-<hash> - the image coding agents run in. It holds no secrets; the
 # runner passes credentials at run time. The container runs as the host uid
 # with HOME=/scratch, so everything installed here must work for any uid.
 FROM node:22-bookworm-slim
@@ -34,4 +34,11 @@ RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
  && rm /tmp/go.tgz
 
 ENV PATH=/usr/local/go/bin:$PATH
+
+# A pinned factory, so the repo's Claude Code hooks (factory frame check) work
+# in the container. The image tag hashes this file and the version.
+ARG FACTORY_VERSION
+RUN GOBIN=/usr/local/bin GOFLAGS=-mod=mod go install github.com/erifsx/software-factory/cmd/factory@${FACTORY_VERSION} \
+ && rm -rf /root/go /root/.cache
+
 WORKDIR /work
