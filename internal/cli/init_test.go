@@ -9,23 +9,36 @@ import (
 	"testing"
 )
 
-// initRepo makes an empty git repo, isolated from the user's git config, and
-// puts a stub `factory` on PATH for the hooks the kit installs.
+// initRepo makes an empty git repo, isolated from the user's git config. PATH
+// holds only git, so no `factory` binary is available to any hook.
 func initRepo(t *testing.T) string {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
 	t.Setenv("HOME", t.TempDir()) // no 1Password or Secretive sockets
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "factory"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	bin := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 	dir := t.TempDir()
 	gitIn(t, dir, "init", "-q", "-b", "main")
 	gitIn(t, dir, "config", "user.name", "Alice")
 	gitIn(t, dir, "config", "user.email", "alice@example.com")
 	return dir
+}
+
+func pubKeyFile(t *testing.T) string {
+	t.Helper()
+	pub := filepath.Join(t.TempDir(), "id.pub")
+	if err := os.WriteFile(pub, []byte("ssh-ed25519 "+keyA+" laptop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return pub
 }
 
 func runInit(t *testing.T, dir string, args ...string) (stdout, stderr string, err error) {
@@ -78,10 +91,7 @@ func TestInitNotARepo(t *testing.T) {
 
 func TestInitBootstrap(t *testing.T) {
 	dir := initRepo(t)
-	pub := filepath.Join(t.TempDir(), "id.pub")
-	if err := os.WriteFile(pub, []byte("ssh-ed25519 "+keyA+" laptop\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	pub := pubKeyFile(t)
 	stdout, stderr, err := runInit(t, dir, "--owner", "alice", "--profile", "ts-web", "--bootstrap",
 		"--signer", "file:"+pub, "--signer", "1password")
 	if err != nil {
@@ -98,7 +108,8 @@ func TestInitBootstrap(t *testing.T) {
 		"bootstrap commit created: " + sha + "\n",
 		"push this commit yourself, then apply the branch ruleset:\n",
 		"factory/frame", "ci", `"GitHub Actions"`, "1 approving review", "force pushes", "bypass list",
-		"no Workflows permission", ".github/workflows/**",
+		"Required for factory/frame to be meaningful: automation/agent tokens (including the factory daemon's PAT) must not have the Workflows permission, otherwise a PR can add a workflow that posts a fake factory/frame check.",
+		".github/workflows/**",
 	} {
 		if !strings.Contains(stdout, s) {
 			t.Errorf("stdout lacks %q:\n%s", s, stdout)
@@ -173,5 +184,76 @@ func TestInitBootstrapNoKeys(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err != nil {
 		t.Fatal("kit files should stay written")
+	}
+}
+
+// An existing repo with history and a committed CODEOWNERS without frame
+// markers: the bootstrap commit introduces the frame, so the kit's own hooks
+// (which need a frame at the base, and a factory binary) must not block it.
+func TestInitBootstrapExistingRepo(t *testing.T) {
+	dir := initRepo(t)
+	putFile(t, dir, ".github/CODEOWNERS", "* @team\n")
+	putFile(t, dir, "Makefile", "verify:\n\tgo test ./...\n")
+	putFile(t, dir, "src/main.go", "package main\n")
+	gitIn(t, dir, "add", "-A")
+	gitIn(t, dir, "commit", "-q", "-m", "initial")
+	putFile(t, dir, "Makefile", "verify:\n\tgo test ./... # local edit\n") // unrelated local change
+
+	stdout, stderr, err := runInit(t, dir, "--owner", "alice", "--bootstrap", "--signer", "file:"+pubKeyFile(t))
+	if err != nil {
+		t.Fatalf("%v\n%s\n%s", err, stdout, stderr)
+	}
+	if msg := gitOut(t, dir, "log", "-1", "--format=%s"); msg != "factory: bootstrap frame" {
+		t.Fatalf("commit %q", msg)
+	}
+	files := gitOut(t, dir, "show", "--name-only", "--format=", "HEAD")
+	for _, f := range []string{".github/CODEOWNERS", ".factory/allowed_signers", "AGENTS.md"} {
+		if !strings.Contains(files, f) {
+			t.Errorf("bootstrap commit lacks %s:\n%s", f, files)
+		}
+	}
+	// Skipped kit files that were already tracked are not committed.
+	if strings.Contains(files, "Makefile") {
+		t.Errorf("bootstrap commit includes the skipped Makefile:\n%s", files)
+	}
+	if co := gitOut(t, dir, "show", "HEAD:.github/CODEOWNERS"); !strings.HasPrefix(co, "* @team\n") || !strings.Contains(co, "# factory:frame-begin") {
+		t.Fatalf("CODEOWNERS:\n%s", co)
+	}
+}
+
+func TestInitBootstrapRetryAfterFailedCommit(t *testing.T) {
+	dir := initRepo(t)
+	pub := pubKeyFile(t)
+	t.Setenv("GIT_AUTHOR_DATE", "not a date") // makes git commit fail
+	_, stderr, err := runInit(t, dir, "--owner", "alice", "--bootstrap", "--signer", "file:"+pub)
+	if err == nil {
+		t.Fatal("bootstrap succeeded despite failing commit")
+	}
+	if _, serr := os.Stat(filepath.Join(dir, ".factory", "allowed_signers")); !os.IsNotExist(serr) {
+		t.Fatalf("allowed_signers left behind after failed commit (%v): %s", serr, stderr)
+	}
+	if st := gitOut(t, dir, "status", "--porcelain", "--", ".factory/allowed_signers"); st != "" {
+		t.Fatalf("allowed_signers still staged: %s", st)
+	}
+
+	os.Unsetenv("GIT_AUTHOR_DATE")
+	stdout, stderr, err := runInit(t, dir, "--owner", "alice", "--bootstrap", "--signer", "file:"+pub)
+	if err != nil {
+		t.Fatalf("retry: %v\n%s\n%s", err, stdout, stderr)
+	}
+	files := gitOut(t, dir, "ls-tree", "-r", "--name-only", "HEAD")
+	for _, f := range []string{".factory/allowed_signers", "AGENTS.md", ".github/CODEOWNERS"} {
+		if !strings.Contains(files, f) {
+			t.Errorf("retry commit lacks %s:\n%s", f, files)
+		}
+	}
+}
+
+// allowed_signers on disk but not committed is not "bootstrapped".
+func TestInitUntrackedSignersNeedBootstrap(t *testing.T) {
+	dir := initRepo(t)
+	putFile(t, dir, ".factory/allowed_signers", "")
+	if _, _, err := runInit(t, dir, "--owner", "alice"); err == nil || !strings.Contains(err.Error(), "--bootstrap") {
+		t.Fatalf("err: %v", err)
 	}
 }

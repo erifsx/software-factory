@@ -16,3 +16,17 @@ ratified, including the one that enrolls new keys. Recover like this:
 
 Enroll at least two keys per owner (for example 1Password and a Mac hardware
 key) so that losing one key never needs this procedure.
+
+## Residual risks
+
+`factory/frame` is a check run that only the "GitHub Actions" app can create,
+and the branch ruleset should require it from that source. Any workflow in the
+repository runs as that same app, so:
+
+- Automation and agent tokens, including the factory daemon's PAT, must not
+  have the Workflows permission. Otherwise a pull request can add a workflow
+  that posts a fake `factory/frame` check, and the frame means nothing.
+- On GitHub Team or Enterprise, also add a push ruleset that restricts
+  `.github/workflows/**` to the frame owner.
+- A repo admin can always bypass the frame (that is what this page relies on).
+  The post-merge audit makes such bypasses visible; it cannot prevent them.

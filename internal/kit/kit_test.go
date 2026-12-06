@@ -1,8 +1,11 @@
 package kit
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -131,8 +134,11 @@ func TestApplyFreshRepo(t *testing.T) {
 	if err := json.Unmarshal([]byte(read(t, dir, ".claude/settings.json")), &settings); err != nil {
 		t.Fatal(err)
 	}
-	const hookJSON = `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write|MultiEdit","hooks":[{"type":"command","command":"factory frame check --worktree 1>&2 || exit 2"}]}],"Stop":[{"hooks":[{"type":"command","command":"factory frame check --worktree 1>&2 || exit 2"}]}]}}`
-	_ = json.Unmarshal([]byte(hookJSON), &wantSettings)
+	hookJSON, _ := json.Marshal(map[string]any{"hooks": map[string]any{
+		"PostToolUse": []any{map[string]any{"matcher": "Edit|Write|MultiEdit", "hooks": []any{map[string]any{"type": "command", "command": postHook}}}},
+		"Stop":        []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": stopHook}}}},
+	}})
+	_ = json.Unmarshal(hookJSON, &wantSettings)
 	if !reflect.DeepEqual(settings, wantSettings) {
 		t.Fatalf("settings.json: %v", settings)
 	}
@@ -329,7 +335,12 @@ func TestFrameWorkflowsUseCheckRuns(t *testing.T) {
 	}
 }
 
-const kitHook = "factory frame check --worktree 1>&2 || exit 2"
+const (
+	needFactory = `command -v factory >/dev/null 2>&1 || { echo "factory is not installed; install it (see AGENTS.md) — CI still enforces the frame" >&2; exit 2; }; `
+	frameCheck  = "factory frame check --worktree 1>&2 || exit 2"
+	postHook    = needFactory + frameCheck
+	stopHook    = `input=$(cat); printf '%s' "$input" | grep -q '"stop_hook_active": *true' && exit 0; ` + needFactory + frameCheck
+)
 
 func TestClaudeSettingsMerge(t *testing.T) {
 	dir := t.TempDir()
@@ -363,13 +374,13 @@ func TestClaudeSettingsMerge(t *testing.T) {
 	}
 	post := s.Hooks["PostToolUse"]
 	if len(post) != 2 || post[0].Hooks[0].Command != "echo hi" ||
-		post[1].Matcher != "Edit|Write|MultiEdit" || post[1].Hooks[0].Command != kitHook {
+		post[1].Matcher != "Edit|Write|MultiEdit" || post[1].Hooks[0].Command != postHook {
 		t.Fatalf("PostToolUse:\n%s", raw)
 	}
-	if st := s.Hooks["Stop"]; len(st) != 1 || st[0].Hooks[0].Command != kitHook {
+	if st := s.Hooks["Stop"]; len(st) != 1 || st[0].Hooks[0].Command != stopHook {
 		t.Fatalf("Stop:\n%s", raw)
 	}
-	if !strings.Contains(raw, "\n  \"hooks\": {\n") || !strings.HasSuffix(raw, "}\n") || !strings.Contains(raw, kitHook) {
+	if !strings.Contains(raw, "\n  \"hooks\": {\n") || !strings.HasSuffix(raw, "}\n") || !strings.Contains(raw, "1>&2") {
 		t.Fatalf("not pretty-printed:\n%s", raw)
 	}
 	// Merging again finds the hooks present and changes nothing.
@@ -383,11 +394,31 @@ func TestClaudeSettingsMerge(t *testing.T) {
 
 func TestClaudeSettingsHookAlreadyPresent(t *testing.T) {
 	dir := t.TempDir()
-	orig := `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"` + kitHook + `"}]}],"Stop":[{"hooks":[{"type":"command","command":"` + kitHook + `"}]}]}}`
+	cmd := func(c string) string { b, _ := json.Marshal(c); return string(b) }
+	orig := `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write|MultiEdit","hooks":[{"type":"command","command":` + cmd(postHook) + `}]}],"Stop":[{"hooks":[{"type":"command","command":` + cmd(stopHook) + `}]}]}}`
 	write(t, dir, ".claude/settings.json", orig)
 	res := apply(t, dir, Options{Owner: "alice"})
 	if !slices.Contains(res.Skipped, ".claude/settings.json") || read(t, dir, ".claude/settings.json") != orig {
 		t.Fatalf("settings with the hooks already present were changed: %+v", res)
+	}
+}
+
+// The same command under a narrower matcher does not cover the kit's hook.
+func TestClaudeSettingsMatcherMustMatch(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, ".claude/settings.json", `{"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"`+frameCheck+`"}]}]}}`)
+	res := apply(t, dir, Options{Owner: "alice"})
+	if !slices.Contains(res.Updated, ".claude/settings.json") {
+		t.Fatalf("not updated: %+v", res)
+	}
+	var s struct {
+		Hooks map[string][]struct{ Matcher string } `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(read(t, dir, ".claude/settings.json")), &s); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Hooks["PostToolUse"]; len(p) != 2 || p[0].Matcher != "Edit" || p[1].Matcher != "Edit|Write|MultiEdit" {
+		t.Fatalf("PostToolUse: %+v", p)
 	}
 }
 
@@ -404,5 +435,52 @@ func TestClaudeSettingsInvalid(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil {
 			t.Errorf("kit written despite invalid settings %q", c)
 		}
+	}
+}
+
+func runHook(t *testing.T, command, stdin, path string) (int, string) {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.Env = []string{"PATH=" + path}
+	cmd.Stdin = strings.NewReader(stdin)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), stderr.String()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return 0, stderr.String()
+}
+
+func TestClaudeHooksBehaviour(t *testing.T) {
+	noFactory := "/usr/bin:/bin"
+	if code, _ := runHook(t, stopHook, `{"session_id":"x","stop_hook_active":true}`, noFactory); code != 0 {
+		t.Fatalf("Stop hook with stop_hook_active: exit %d", code)
+	}
+	for _, c := range []string{postHook, stopHook} {
+		code, stderr := runHook(t, c, `{"stop_hook_active": false}`, noFactory)
+		if code != 2 || !strings.Contains(stderr, "factory is not installed") {
+			t.Fatalf("missing factory: exit %d stderr %q", code, stderr)
+		}
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "factory"), []byte("#!/bin/sh\necho violation >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if code, stderr := runHook(t, stopHook, `{}`, bin+":"+noFactory); code != 2 || !strings.Contains(stderr, "violation") {
+		t.Fatalf("failing check: exit %d stderr %q", code, stderr)
+	}
+}
+
+func TestBreakGlassResidualRisks(t *testing.T) {
+	dir := t.TempDir()
+	apply(t, dir, Options{Owner: "alice"})
+	s := read(t, dir, "docs/factory/break-glass.md")
+	if !strings.Contains(s, "\n## Residual risks\n") || !strings.Contains(s, "Workflows permission") {
+		t.Fatalf("break-glass.md:\n%s", s)
 	}
 }

@@ -55,20 +55,19 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return usageErr(cmd, errors.New("not in a git repository (use --repo-dir)"))
 			}
-			_, err = os.Lstat(filepath.Join(root, filepath.FromSlash(signersPath)))
-			hasSigners := err == nil
+			// Bootstrapped means allowed_signers is committed, not merely on disk:
+			// a failed bootstrap must stay retryable.
+			bootstrapped := inHead(root, signersPath)
 			switch {
-			case err != nil && !os.IsNotExist(err):
-				return usageErr(cmd, err)
-			case !hasSigners && !bootstrap:
-				return usageErr(cmd, fmt.Errorf("%s does not exist: run with --bootstrap to enroll your signing keys and create the bootstrap commit", signersPath))
-			case hasSigners && bootstrap:
-				return usageErr(cmd, fmt.Errorf("already bootstrapped: %s exists; enroll more keys with `factory keys add`", signersPath))
+			case !bootstrapped && !bootstrap:
+				return usageErr(cmd, fmt.Errorf("%s is not committed: run with --bootstrap to enroll your signing keys and create the bootstrap commit", signersPath))
+			case bootstrapped && bootstrap:
+				return usageErr(cmd, fmt.Errorf("already bootstrapped: %s is committed; enroll more keys with `factory keys add`", signersPath))
 			}
 
 			res, err := kit.Apply(root, kit.Options{Profile: profile, Owner: owner, Force: force})
 			if err != nil {
-				return usageErr(cmd, err)
+				return fail(cmd, err)
 			}
 			out := cmd.OutOrStdout()
 			for _, p := range res.Created {
@@ -82,14 +81,22 @@ func newInitCmd() *cobra.Command {
 			}
 			if hp, _ := git(root, "config", "--get", "core.hooksPath"); hp != ".githooks" {
 				if _, err := git(root, "config", "core.hooksPath", ".githooks"); err != nil {
-					return usageErr(cmd, err)
+					return fail(cmd, err)
 				}
 				fmt.Fprintln(out, "set git core.hooksPath to .githooks")
 			}
 			if !bootstrap {
 				return nil
 			}
-			return runBootstrap(cmd, root, owner, comment, signers, res.Paths())
+			// Commit what init wrote, plus skipped kit files git does not track
+			// yet (left by a failed bootstrap); never a tracked file's local edits.
+			paths := append(append([]string(nil), res.Created...), res.Updated...)
+			for _, p := range res.Skipped {
+				if !inHead(root, p) {
+					paths = append(paths, p)
+				}
+			}
+			return runBootstrap(cmd, root, owner, comment, signers, paths)
 		},
 	}
 	c.Flags().StringVar(&owner, "owner", "", "GitHub login that owns the frame (required)")
@@ -103,10 +110,24 @@ func newInitCmd() *cobra.Command {
 	return c
 }
 
-// runBootstrap enrolls the owner's keys and commits the kit and
+// inHead reports whether path is committed in HEAD.
+func inHead(root, path string) bool {
+	_, err := git(root, "cat-file", "-e", "HEAD:"+path)
+	return err == nil
+}
+
+// runBootstrap enrolls the owner's keys and commits kitPaths and
 // allowed_signers. Unavailable signers are warnings; zero keys is an error.
+// If the commit fails, allowed_signers is restored to its state before the
+// run, so the bootstrap can be retried.
 func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitPaths []string) error {
 	out, errw := cmd.OutOrStdout(), cmd.ErrOrStderr()
+	signersFile := filepath.Join(root, filepath.FromSlash(signersPath))
+	before, rerr := os.ReadFile(signersFile)
+	existed := rerr == nil
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return fail(cmd, rerr)
+	}
 	added := 0
 	for _, s := range signers {
 		line, err := resolveKey(s, comment)
@@ -123,18 +144,38 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 	if added == 0 {
 		return usageErr(cmd, errors.New("no signing key enrolled; nothing committed (fix a signer above and re-run with --bootstrap)"))
 	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		_, _ = git(root, "rm", "--cached", "-q", "--ignore-unmatch", "--", signersPath)
+		var cerr error
+		if existed {
+			cerr = os.WriteFile(signersFile, before, 0o644)
+		} else {
+			cerr = os.Remove(signersFile)
+		}
+		if cerr != nil {
+			fmt.Fprintf(errw, "could not restore %s: %v\n", signersPath, cerr)
+		}
+	}()
 	paths := append(append([]string(nil), kitPaths...), signersPath)
 	if _, err := git(root, append([]string{"add", "--"}, paths...)...); err != nil {
-		return usageErr(cmd, err)
+		return fail(cmd, err)
 	}
+	// The bootstrap commit introduces the frame, so the kit's own hooks (which
+	// need a frame at the base and a factory binary) are disabled for it alone.
 	// Passing the paths commits exactly them, not anything else already staged.
-	commit := append([]string{"-c", "commit.gpgsign=false", "commit", "-q", "-m", "factory: bootstrap frame", "--"}, paths...)
+	commit := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+		"commit", "-q", "-m", "factory: bootstrap frame", "--"}, paths...)
 	if _, err := git(root, commit...); err != nil {
-		return usageErr(cmd, err)
+		return fail(cmd, fmt.Errorf("bootstrap commit failed (%s not kept; re-run with --bootstrap): %w", signersPath, err))
 	}
+	committed = true
 	sha, err := git(root, "rev-parse", "--short", "HEAD")
 	if err != nil {
-		return usageErr(cmd, err)
+		return fail(cmd, err)
 	}
 	fmt.Fprintf(out, "bootstrap commit created: %s\n", sha)
 	fmt.Fprintln(out, "push this commit yourself, then apply the branch ruleset:")
@@ -142,7 +183,8 @@ func runBootstrap(cmd *cobra.Command, root, owner, comment string, signers, kitP
 	fmt.Fprintln(out, "  2. Require 1 approving review")
 	fmt.Fprintln(out, "  3. Block force pushes")
 	fmt.Fprintln(out, "  4. Leave the bypass list empty")
-	fmt.Fprintln(out, "  5. Give automation tokens (the factory daemon's PAT) no Workflows permission, so agents can't add workflows that impersonate checks")
+	fmt.Fprintln(out, "  5. Required for factory/frame to be meaningful: automation/agent tokens (including the factory daemon's PAT) must not have the Workflows permission, otherwise a PR can add a workflow that posts a fake factory/frame check.")
 	fmt.Fprintf(out, "  6. On GitHub Team/Enterprise, add a push ruleset restricting .github/workflows/** to the owner (@%s)\n", owner)
+	fmt.Fprintln(out, "  See docs/factory/break-glass.md (Residual risks).")
 	return nil
 }

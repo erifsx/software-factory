@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -530,4 +531,34 @@ func TestVerifyBaseControlFilesMustBeRegular(t *testing.T) {
 		t.Fatalf("allowed_signers symlink: exit %d", code)
 	}
 	noSuccess(t, f)
+}
+
+func TestUnsignedSummaryCapped(t *testing.T) {
+	var paths []string
+	for i := 0; i < 2000; i++ {
+		paths = append(paths, fmt.Sprintf(".factory/%s-%04d.json", strings.Repeat("x", 60), i))
+	}
+	s := unsignedSummary(7, paths)
+	if utf8.RuneCountInString(s) > maxSummary {
+		t.Fatalf("summary has %d runes", utf8.RuneCountInString(s))
+	}
+	if !strings.Contains(s, "- `"+paths[0]+"`\n") || strings.Contains(s, paths[len(paths)-1]) {
+		t.Fatal("summary should list the first paths and drop the last")
+	}
+	if !regexp.MustCompile(`- … \d+ more\n`).MatchString(s) || !strings.Contains(s, "factory frame ratify 7") {
+		t.Fatalf("summary tail:\n%s", s[len(s)-200:])
+	}
+	if short := unsignedSummary(7, paths[:2]); strings.Contains(short, "more") {
+		t.Fatalf("short summary truncated:\n%s", short)
+	}
+}
+
+func TestVerifyFinalCheckRunErrorExits3(t *testing.T) {
+	f := newFakePR(t, "")
+	useFake(t, f)
+	f.Err["CreateCheckRun"] = errors.New("api down")
+	code, out := runVerify(t)
+	if code != 3 || !strings.Contains(out, "creating the factory/frame check run failed: api down") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
 }

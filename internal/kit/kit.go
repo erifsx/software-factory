@@ -259,7 +259,7 @@ func mergeCodeowners(repoRoot string, blk []string) ([]byte, error) {
 
 // mergeSettings adds the kit's Claude Code hooks (kit, the template
 // settings.json) to an existing settings.json. A hook entry is added only when
-// no entry for that event already runs an identical command; every other key
+// no entry for that event has the same matcher and identical commands; every other key
 // is kept. It returns the existing bytes unchanged when nothing is added, and
 // errors (writing nothing) on invalid JSON.
 func mergeSettings(repoRoot string, kit []byte) ([]byte, error) {
@@ -303,7 +303,7 @@ func mergeSettings(repoRoot string, kit []byte) ([]byte, error) {
 			}
 		}
 		for _, w := range want.Hooks[event] {
-			if !hasCommand(entries, commands(w)) {
+			if !hasCommand(entries, w) {
 				entries = append(entries, w)
 				changed = true
 			}
@@ -339,15 +339,27 @@ func commands(entry any) []string {
 	return out
 }
 
-// hasCommand reports whether any entry runs every one of cmds.
-func hasCommand(entries []any, cmds []string) bool {
+// hasCommand reports whether an entry with want's matcher (exactly, absent
+// meaning "") runs every one of want's commands.
+func hasCommand(entries []any, want map[string]any) bool {
+	cmds := commands(want)
 	for _, e := range entries {
+		if matcher(e) != matcher(want) {
+			continue
+		}
 		have := commands(e)
 		if len(cmds) > 0 && !slices.ContainsFunc(cmds, func(c string) bool { return !slices.Contains(have, c) }) {
 			return true
 		}
 	}
 	return false
+}
+
+// matcher returns a hook entry's matcher, or "" when it has none.
+func matcher(entry any) string {
+	e, _ := entry.(map[string]any)
+	m, _ := e["matcher"].(string)
+	return m
 }
 
 type status int

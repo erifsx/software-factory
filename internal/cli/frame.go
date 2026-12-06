@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
@@ -139,7 +140,8 @@ const (
 	unsignedLabel      = "factory:frame-unsigned"
 	codeownersPath     = ".github/CODEOWNERS"
 	allowedSignersPath = ".factory/allowed_signers"
-	maxDescription     = 140 // keeps the check run title to one readable line
+	maxDescription     = 140   // keeps the check run title to one readable line
+	maxSummary         = 60000 // under GitHub's 65535-character check run summary limit
 )
 
 var (
@@ -527,13 +529,28 @@ func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title
 	if st.Ratified {
 		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", nil
 	}
+	return "failure", unsignedDescription(st.Unsigned), unsignedSummary(n, st.Unsigned), nil
+}
+
+// unsignedSummary lists unsigned paths for the check run body, within
+// maxSummary runes; paths that do not fit are counted as "… N more".
+func unsignedSummary(n int, paths []string) string {
+	head := "Frame changes without a valid owner signature:\n\n"
+	tail := fmt.Sprintf("\nAn owner ratifies them with `factory frame ratify %d`.\n", n)
+	const reserve = 32 // room for the "… N more" line
 	var b strings.Builder
-	b.WriteString("Frame changes without a valid owner signature:\n\n")
-	for _, p := range st.Unsigned {
-		fmt.Fprintf(&b, "- `%s`\n", p)
+	b.WriteString(head)
+	size := utf8.RuneCountInString(head) + utf8.RuneCountInString(tail) + reserve
+	for i, p := range paths {
+		line := fmt.Sprintf("- `%s`\n", p)
+		if size += utf8.RuneCountInString(line); size > maxSummary {
+			fmt.Fprintf(&b, "- … %d more\n", len(paths)-i)
+			break
+		}
+		b.WriteString(line)
 	}
-	fmt.Fprintf(&b, "\nAn owner ratifies them with `factory frame ratify %d`.\n", n)
-	return "failure", unsignedDescription(st.Unsigned), b.String(), nil
+	b.WriteString(tail)
+	return b.String()
 }
 
 func newFrameVerifyCmd() *cobra.Command {
@@ -600,7 +617,7 @@ func newFrameVerifyCmd() *cobra.Command {
 				return internal(err)
 			}
 			if err := client.CreateCheckRun(repo, pf.pr.HeadSHA, checkName, state, desc, summary); err != nil {
-				return fail(cmd, err)
+				return fail(cmd, fmt.Errorf("creating the %s check run failed: %w", checkName, err))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", state, desc)
 			return nil
