@@ -130,11 +130,11 @@ CI (GitHub Actions): verify, factory/frame check, signature verification.
 | Command | Purpose |
 |---|---|
 | `factory doctor` | Checks the tools it needs (git, gh, op, docker, claude, codex, bob, and the toolchain for the profile), GitHub auth, 1Password auth and signer setup. For each failure it prints the exact fix. It never installs anything without asking. |
-| `factory init [--profile ts-web] [--repo owner/name]` | Writes the repo kit into the current repo. It is idempotent and opens its changes as a PR (signed, because it touches the frame). |
+| `factory init [--profile ts-web] [--owner <login>] [--bootstrap]` | Writes the repo kit into the current repo. It is idempotent. With `--bootstrap` it enrolls signing keys and creates the first commit locally; the human pushes it. |
 | `factory run` | The daemon. It polls each enrolled repo and runs tasks and reviews. |
 | `factory task <issue>` | Runs one task in the foreground, for debugging. |
 | `factory review <pr>` | Runs the review panel on any PR, including ones written by humans. |
-| `factory frame check [--staged\|--range A...B\|--ci]` | The tripwire. It checks frame edits, banned text and JSON pins. Hooks and CI both use it. |
+| `factory frame check [--staged\|--worktree\|--range A...B]` | The tripwire. It checks frame edits, banned text and JSON pins. Hooks and CI both use it. |
 | `factory frame ratify <pr> [--sign <code>]` | Lists the frame changes in a PR, then signs them. |
 | `factory keys add --signer 1password\|mac` | Enrolls a signing key. This is itself a frame change, so an existing key must ratify it. |
 | `factory upgrade` | Pulls a newer repo kit into the repo as a signed PR. |
@@ -323,7 +323,7 @@ any phase ──► factory:blocked (comment explains why + what's needed)
 - **Bootstrapping trust.** `factory init` on a repo without `.factory/allowed_signers`:
   1. It asks the human running it to enroll **two keys by default**: their 1Password key and their Mac-hardware key. That way losing one doesn't lock the repo.
   2. It commits `allowed_signers` and the CODEOWNERS frame as the **first commit, pushed directly** by that human, before the ruleset exists. This is trust on first use, done by a person at a keyboard. The daemon never does it.
-  3. The rest of the kit then arrives as a normal ratified PR.
+  3. Later kit changes (upgrades) arrive as normal ratified PRs.
 - **Recovery (break-glass).**
   1. A repo admin temporarily removes `factory/frame` from the required checks.
   2. The admin merges a PR that rewrites `allowed_signers`.
