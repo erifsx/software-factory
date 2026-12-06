@@ -63,6 +63,11 @@ func Path(stateDir, repo string, issue int) (string, error) {
 	if !repoRe.MatchString(repo) {
 		return "", fmt.Errorf("worktree: invalid repo %q", repo)
 	}
+	for _, part := range strings.Split(repo, "/") {
+		if strings.Trim(part, ".") == "" {
+			return "", fmt.Errorf("worktree: invalid repo %q", repo)
+		}
+	}
 	if issue <= 0 {
 		return "", fmt.Errorf("worktree: invalid issue number %d", issue)
 	}
@@ -83,8 +88,8 @@ func runGit(repoDir string, args ...string) error {
 // relative path, a path that already exists (file, directory or symlink), a
 // branch name git rejects, and a base that looks like an option.
 func Create(repoDir, path, branch, base string) error {
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("worktree: path %q is not absolute", path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("worktree: path %q is not absolute and clean", path)
 	}
 	if base == "" || strings.HasPrefix(base, "-") {
 		return fmt.Errorf("worktree: invalid base %q", base)
@@ -100,19 +105,59 @@ func Create(repoDir, path, branch, base string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("worktree: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	parent := filepath.Dir(path)
+	_, perr := os.Lstat(parent)
+	parentNew := errors.Is(perr, os.ErrNotExist)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return fmt.Errorf("worktree: %w", err)
 	}
-	return runGit(repoDir, "worktree", "add", "-b", branch, "--", path, base)
+	err := runGit(repoDir, "worktree", "add", "-b", branch, "--", path, base)
+	if err != nil && parentNew {
+		_ = os.Remove(parent) // only succeeds if empty
+	}
+	return err
 }
 
-// Remove force-removes the worktree at path and prunes stale entries.
-func Remove(repoDir, path string) error {
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("worktree: path %q is not absolute", path)
+// inside reports whether path is strictly below root, comparing cleaned paths
+// and, where they exist, symlink-resolved ones.
+func inside(root, path string) bool {
+	under := func(r, p string) bool {
+		rel, err := filepath.Rel(r, p)
+		return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	}
-	if err := runGit(repoDir, "worktree", "remove", "--force", "--", path); err != nil {
-		return err
+	if !under(root, path) {
+		return false
 	}
-	return runGit(repoDir, "worktree", "prune")
+	rr, err1 := filepath.EvalSymlinks(root)
+	rp, err2 := filepath.EvalSymlinks(path)
+	if err1 == nil && err2 == nil {
+		return under(rr, rp)
+	}
+	if err2 == nil { // path exists but root does not
+		return false
+	}
+	return true
+}
+
+// Remove force-removes the worktree at path, which must lie inside
+// <stateDir>/factory/worktrees, and always prunes stale entries, even when the
+// removal fails (the removal error is returned). The branch is kept on purpose:
+// it may back an open pull request.
+func Remove(stateDir, repoDir, path string) error {
+	if stateDir == "" || !filepath.IsAbs(stateDir) {
+		return fmt.Errorf("worktree: state dir %q is not absolute", stateDir)
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("worktree: path %q is not absolute and clean", path)
+	}
+	root := filepath.Join(filepath.Clean(stateDir), "factory", "worktrees")
+	if !inside(root, path) {
+		return fmt.Errorf("worktree: refusing to remove %s outside %s", path, root)
+	}
+	rmErr := runGit(repoDir, "worktree", "remove", "--force", "--", path)
+	pruneErr := runGit(repoDir, "worktree", "prune")
+	if rmErr != nil {
+		return rmErr
+	}
+	return pruneErr
 }

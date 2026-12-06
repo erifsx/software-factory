@@ -47,13 +47,10 @@ func TestPath(t *testing.T) {
 	if p != want {
 		t.Errorf("got %q want %q", p, want)
 	}
-	for _, bad := range []string{"../x/y", "x", "a/b/c", "a b/c", "a/b;c", "/a/b", ""} {
+	for _, bad := range []string{"../x/y", "../x", "./x", "x/..", "../..", ".../x", "x", "a/b/c", "a b/c", "a/b;c", "/a/b", ""} {
 		if _, err := Path(state, bad, 1); err == nil {
 			t.Errorf("repo %q accepted", bad)
 		}
-	}
-	if p, err := Path(state, "../x", 1); err == nil && !strings.HasPrefix(p, state+string(filepath.Separator)) {
-		t.Errorf("escaped: %q", p)
 	}
 	for _, n := range []int{0, -1} {
 		if _, err := Path(state, "a/b", n); err == nil {
@@ -97,7 +94,11 @@ func newRepo(t *testing.T) string {
 
 func TestCreateRemove(t *testing.T) {
 	repo := newRepo(t)
-	p := filepath.Join(t.TempDir(), "wt", "1")
+	state := t.TempDir()
+	p, err := Path(state, "o/r", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := Create(repo, p, "factory/1-x", "main"); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestCreateRemove(t *testing.T) {
 	if err := Create(repo, filepath.Join(t.TempDir(), "o"), "factory/1-x", "main"); err == nil {
 		t.Error("duplicate branch succeeded")
 	}
-	if err := Remove(repo, p); err != nil {
+	if err := Remove(state, repo, p); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(p); err == nil {
@@ -128,6 +129,9 @@ func TestCreateRejects(t *testing.T) {
 	repo := newRepo(t)
 	base := t.TempDir()
 	abs := func(n string) string { return filepath.Join(base, n) }
+	if err := Create(repo, base+"/x/../y", "factory/1-a", "main"); err == nil {
+		t.Error("non-clean path accepted")
+	}
 	if err := Create(repo, "rel/path", "factory/1-a", "main"); err == nil {
 		t.Error("relative path accepted")
 	}
@@ -157,5 +161,53 @@ func TestCreateRejects(t *testing.T) {
 	// a dash-leading absolute-looking leaf is fine because path is absolute
 	if err := Create(repo, abs("-dash"), "factory/1-dash", "main"); err != nil {
 		t.Errorf("dash leaf: %v", err)
+	}
+}
+
+func TestRemoveGuards(t *testing.T) {
+	repo := newRepo(t)
+	state := t.TempDir()
+	if err := Remove(state, repo, "rel/x"); err == nil {
+		t.Error("relative accepted")
+	}
+	outside := t.TempDir()
+	if err := Remove(state, repo, outside); err == nil {
+		t.Error("outside accepted")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Error("outside dir removed")
+	}
+	root := filepath.Join(state, "factory", "worktrees")
+	if err := Remove(state, repo, root); err == nil {
+		t.Error("root itself accepted")
+	}
+	if err := Remove(state, repo, filepath.Join(root, "..", "..", "x")); err == nil {
+		t.Error("traversal accepted")
+	}
+	// unregistered path inside root: errors, but prunes stale entries
+	p, _ := Path(state, "o/r", 5)
+	stale, _ := Path(state, "o/r", 6)
+	if err := Create(repo, stale, "factory/6-s", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := Remove(state, repo, p); err == nil {
+		t.Error("unregistered path succeeded")
+	}
+	if strings.Contains(git(t, repo, "worktree", "list"), "factory/worktrees") {
+		t.Error("stale entry not pruned")
+	}
+}
+
+func TestCreateFailureCleansParent(t *testing.T) {
+	repo := newRepo(t)
+	p := filepath.Join(t.TempDir(), "new", "1")
+	if err := Create(repo, p, "factory/1-a", "nobase"); err == nil {
+		t.Fatal("bad base accepted")
+	}
+	if _, err := os.Lstat(filepath.Dir(p)); err == nil {
+		t.Error("parent dir left behind")
 	}
 }
