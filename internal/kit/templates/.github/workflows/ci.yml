@@ -1,3 +1,5 @@
+# On GitHub Enterprise Server, actions/checkout and actions/setup-go must be
+# available on the instance (synced from github.com or mirrored locally).
 name: ci
 on:
   pull_request:

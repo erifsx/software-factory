@@ -4,19 +4,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"software-factory/internal/frame"
+	"software-factory/internal/ghhost"
 	"software-factory/internal/gitdiff"
 	"software-factory/internal/github"
 	"software-factory/internal/ratify"
@@ -278,46 +279,84 @@ func normalizeRepo(s string) (string, error) {
 	return r, nil
 }
 
-// parseRemoteRepo extracts "owner/name" from a github.com remote URL.
-func parseRemoteRepo(remote string) (string, error) {
-	remote = strings.TrimSpace(remote)
-	bad := fmt.Errorf("remote %q is not a github.com repository URL", remote)
-	var path string
-	if u, err := url.Parse(remote); err == nil && u.Scheme != "" {
-		switch u.Scheme {
-		case "https", "http", "ssh", "git+ssh":
-		default:
-			return "", bad
-		}
-		if u.Hostname() != "github.com" || u.RawQuery != "" || u.Fragment != "" {
-			return "", bad
-		}
-		path = strings.TrimPrefix(u.Path, "/")
-	} else if at := strings.Index(remote, "@github.com:"); at > 0 && !strings.ContainsAny(remote[:at], "/:") {
-		path = remote[at+len("@github.com:"):]
-	} else {
-		return "", bad
-	}
-	r, err := normalizeRepo(strings.TrimSuffix(path, ".git"))
+// parseRemote splits a GitHub remote URL (https://HOST/o/r, ssh://git@HOST[:port]/o/r
+// or git@HOST:o/r, each with an optional .git) into its host and "owner/name".
+// Any host is accepted: it is data, not a check.
+func parseRemote(remote string) (host, ownerRepo string, err error) {
+	host, path, err := ghhost.SplitRemote(remote)
 	if err != nil {
-		return "", bad
+		return "", "", err
 	}
-	return r, nil
+	if ownerRepo, err = normalizeRepo(strings.TrimSuffix(path, ".git")); err != nil {
+		return "", "", fmt.Errorf("remote %q is not a GitHub repository URL", strings.TrimSpace(remote))
+	}
+	return host, ownerRepo, nil
+}
+
+// originURL returns the origin remote URL of the repo at dir ("" for the
+// current directory), or "" if there is none.
+func originURL(dir string) string {
+	if dir == "" {
+		dir = "."
+	}
+	out, err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// target is the GitHub instance and repository a command acts on.
+type target struct {
+	host ghhost.Host
+	repo string
+}
+
+// lazyOrigin returns a function reading the origin remote URL of dir at most once.
+func lazyOrigin(dir string) func() string {
+	return sync.OnceValue(func() string { return originURL(dir) })
+}
+
+// resolveHost picks the GitHub instance: see ghhost.Resolve, with the global
+// --host flag. The origin remote is read only when nothing else names a host.
+func resolveHost(cmd *cobra.Command, origin func() string) (ghhost.Host, error) {
+	flag, _ := cmd.Flags().GetString("host")
+	remote := ""
+	if flag == "" && os.Getenv("GH_HOST") == "" && os.Getenv("GITHUB_SERVER_URL") == "" {
+		remote = origin()
+	}
+	return ghhost.Resolve(flag, os.Getenv, remote)
 }
 
 // resolveRepo picks the repo from --repo, $GITHUB_REPOSITORY, or the origin remote.
-func resolveRepo(flag string) (string, error) {
+func resolveRepo(flag string, origin func() string) (string, error) {
 	if flag != "" {
 		return normalizeRepo(flag)
 	}
 	if env := os.Getenv("GITHUB_REPOSITORY"); env != "" {
 		return normalizeRepo(env)
 	}
-	out, err := exec.Command("git", "remote", "get-url", "origin").Output()
-	if err != nil {
+	remote := origin()
+	if remote == "" {
 		return "", errors.New("cannot determine the repository: pass --repo owner/name")
 	}
-	return parseRemoteRepo(string(out))
+	_, repo, err := parseRemote(remote)
+	return repo, err
+}
+
+// resolveTarget resolves the host and repo; dir is the repo directory whose
+// origin remote is consulted ("" for the current directory).
+func resolveTarget(cmd *cobra.Command, repoFlag, dir string) (target, error) {
+	origin := lazyOrigin(dir)
+	host, err := resolveHost(cmd, origin)
+	if err != nil {
+		return target{}, err
+	}
+	repo, err := resolveRepo(repoFlag, origin)
+	if err != nil {
+		return target{}, err
+	}
+	return target{host: host, repo: repo}, nil
 }
 
 func parsePRNumber(s string) (int, error) {
@@ -417,11 +456,12 @@ func newFrameRatifyCmd() *cobra.Command {
 					return usageErr(cmd, err)
 				}
 			}
-			repo, err := resolveRepo(repoFlag)
+			tg, err := resolveTarget(cmd, repoFlag, "")
 			if err != nil {
 				return usageErr(cmd, err)
 			}
-			client, err := newGitHubClient()
+			repo := tg.repo
+			client, err := newGitHubClient(tg.host)
 			if err != nil {
 				return fail(cmd, err)
 			}
@@ -439,7 +479,7 @@ func newFrameRatifyCmd() *cobra.Command {
 					fmt.Fprintln(out, "no frame changes")
 					return nil
 				}
-				link := fmt.Sprintf("https://github.com/%s/pull/%d/files", repo, n)
+				link := tg.host.WebURL("%s/pull/%d/files", repo, n)
 				for _, f := range pf.payload.Files {
 					fmt.Fprintf(out, "%s  owners: %s\n  before: %s\n  after:  %s\n  %s\n", display(f.Path),
 						formatOwners(pf.base.Owners(f.Path)), identity(f.Before), identity(f.After), link)
@@ -583,11 +623,12 @@ func newFrameVerifyCmd() *cobra.Command {
 			if n <= 0 {
 				return usageErr(cmd, errors.New("--pr <n> is required"))
 			}
-			repo, err := resolveRepo(repoFlag)
+			tg, err := resolveTarget(cmd, repoFlag, "")
 			if err != nil {
 				return usageErr(cmd, err)
 			}
-			client, err := newGitHubClient()
+			repo := tg.repo
+			client, err := newGitHubClient(tg.host)
 			if err != nil {
 				return fail(cmd, err)
 			}

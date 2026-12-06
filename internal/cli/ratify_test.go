@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"software-factory/internal/ghhost"
 	"software-factory/internal/gitdiff"
 	"software-factory/internal/github"
 	"software-factory/internal/ratify"
@@ -81,11 +82,18 @@ func newFakePR(t *testing.T, allowed string) *github.Fake {
 	return f
 }
 
-func useFake(t *testing.T, f *github.Fake) {
+// useFake makes commands use f; the returned pointer holds the host they
+// asked for. It clears the environment that selects a host or repo.
+func useFake(t *testing.T, f *github.Fake) *ghhost.Host {
 	t.Helper()
+	for _, v := range []string{"GH_HOST", "GITHUB_SERVER_URL", "GITHUB_API_URL", "GITHUB_REPOSITORY"} {
+		t.Setenv(v, "")
+	}
+	var got ghhost.Host
 	old := newGitHubClient
-	newGitHubClient = func() (github.Client, error) { return f, nil }
+	newGitHubClient = func(h ghhost.Host) (github.Client, error) { got = h; return f, nil }
 	t.Cleanup(func() { newGitHubClient = old })
+	return &got
 }
 
 func runFactory(t *testing.T, args ...string) (code int, stdout, stderr string) {
@@ -383,32 +391,72 @@ func TestVerifyMissingBaseCodeowners(t *testing.T) {
 	}
 }
 
-func TestParseRemoteRepo(t *testing.T) {
-	for in, want := range map[string]string{
-		"git@github.com:Acme/Widgets.git":        "acme/widgets",
-		"https://github.com/acme/widgets":        "acme/widgets",
-		"https://github.com/acme/widgets.git\n":  "acme/widgets",
-		"ssh://git@github.com/acme/widgets.git":  "acme/widgets",
-		"https://x@github.com/acme/my.repo.git":  "acme/my.repo",
-		"https://gitlab.com/acme/widgets.git":    "",
-		"https://github.com/acme/widgets/extra":  "",
-		"git@github.com.evil.example:acme/w.git": "",
-		"https://github.com.evil.example/acme/w": "",
-		"https://github.com/acme/widgets?x=1":    "",
-		"https://github.com/acme/../widgets.git": "",
-		"git@github.com:acme/widgets":            "acme/widgets",
-		"":                                       "",
+func TestParseRemote(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"git@github.com:Acme/Widgets.git":                {"github.com", "acme/widgets"},
+		"https://github.com/acme/widgets":                {"github.com", "acme/widgets"},
+		"https://github.com/acme/widgets.git\n":          {"github.com", "acme/widgets"},
+		"ssh://git@github.com/acme/widgets.git":          {"github.com", "acme/widgets"},
+		"https://x@github.com/acme/my.repo.git":          {"github.com", "acme/my.repo"},
+		"git@github.com:acme/widgets":                    {"github.com", "acme/widgets"},
+		"https://GHES.corp.example/acme/widgets.git":     {"ghes.corp.example", "acme/widgets"},
+		"https://ghes.corp.example:8443/acme/widgets":    {"ghes.corp.example:8443", "acme/widgets"},
+		"ssh://git@ghes.corp.example:2222/acme/w.git":    {"ghes.corp.example", "acme/w"},
+		"git@ghes.corp.example:acme/w.git":               {"ghes.corp.example", "acme/w"},
+		"https://github.com.evil.example/acme/w":         {"github.com.evil.example", "acme/w"}, // the host is data
+		"https://ghes.corp.example/acme/widgets/extra":   {},
+		"https://ghes.corp.example/acme/widgets?x=1":     {},
+		"https://ghes.corp.example/acme/widgets#x":       {},
+		"https://ghes.corp.example/acme/../widgets.git":  {},
+		"ssh://git@ghes.corp.example/acme/widgets/extra": {},
+		"git@ghes.corp.example:acme/widgets/extra":       {},
+		"git@ghes.corp.example:/acme/widgets":            {},
+		"ftp://ghes.corp.example/acme/widgets":           {},
+		"https://ghes.corp.example:99999/acme/w":         {},
+		"/local/acme/widgets":                            {},
+		"":                                               {},
 	} {
-		got, err := parseRemoteRepo(in)
-		if want == "" {
+		host, repo, err := parseRemote(in)
+		if want[0] == "" {
 			if err == nil {
-				t.Errorf("%q: want error, got %q", in, got)
+				t.Errorf("%q: want error, got %q %q", in, host, repo)
 			}
 			continue
 		}
-		if err != nil || got != want {
-			t.Errorf("%q: got %q, %v; want %q", in, got, err, want)
+		if err != nil || host != want[0] || repo != want[1] {
+			t.Errorf("%q: got %q %q, %v; want %q", in, host, repo, err, want)
 		}
+	}
+}
+
+func TestRatifyListLinkUsesHost(t *testing.T) {
+	f := newFakePR(t, "")
+	got := useFake(t, f)
+	code, out, errOut := runFactory(t, "--host", "ghes.corp.example", "frame", "ratify", "7", "--repo", tRepo)
+	if code != 0 {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	if !strings.Contains(out, "https://ghes.corp.example/acme/widgets/pull/7/files") || strings.Contains(out, "github.com") {
+		t.Fatalf("link:\n%s", out)
+	}
+	if *got != ghhost.ForHost("ghes.corp.example") {
+		t.Fatalf("client host %+v", *got)
+	}
+}
+
+func TestHostFromEnvAndBadHost(t *testing.T) {
+	f := newFakePR(t, "")
+	got := useFake(t, f)
+	t.Setenv("GITHUB_SERVER_URL", "https://ghes.corp.example")
+	t.Setenv("GITHUB_API_URL", "https://ghes.corp.example/api/v3")
+	if code, out, errOut := runFactory(t, "frame", "ratify", "7", "--repo", tRepo); code != 0 || !strings.Contains(out, "https://ghes.corp.example/acme/widgets/pull/7/files") {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	if *got != (ghhost.Host{Web: "ghes.corp.example", APIBase: "https://ghes.corp.example/api/v3/"}) {
+		t.Fatalf("client host %+v", *got)
+	}
+	if code, _, errOut := runFactory(t, "--host", "https://x", "frame", "ratify", "7", "--repo", tRepo); code != exitConfig || !strings.Contains(errOut, "invalid GitHub host") {
+		t.Fatalf("bad host: exit %d: %s", code, errOut)
 	}
 }
 

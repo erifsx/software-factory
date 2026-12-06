@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"software-factory/internal/ghhost"
 	"software-factory/internal/gitdiff"
 )
 
@@ -25,9 +26,14 @@ func (t toServer) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func testClient(t *testing.T, h http.HandlerFunc) *restClient {
 	t.Helper()
+	return testClientAt(t, ghhost.ForHost("github.com"), h)
+}
+
+func testClientAt(t *testing.T, host ghhost.Host, h http.HandlerFunc) *restClient {
+	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := newClient("tok", "", toServer{srv})
+	c, err := newClient(host, "tok", "", toServer{srv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,6 +138,88 @@ func TestGetAllRefusesForeignNextLink(t *testing.T) {
 	})
 	if _, err := c.TeamMembers("acme/platform"); err == nil || !strings.Contains(err.Error(), "next-page link") {
 		t.Fatalf("want refusal, got %v", err)
+	}
+}
+
+func TestGHESNextLinks(t *testing.T) {
+	ghes := ghhost.ForHost("ghes.corp")
+	for next, ok := range map[string]bool{
+		"https://ghes.corp/api/v3/orgs/acme/teams/platform/members?page=2":            true,
+		"https://GHES.corp/api/v3/orgs/acme/teams/platform/members?page=2":            true,
+		"https://evil/api/v3/orgs/acme/teams/platform/members?page=2":                 false,
+		"https://ghes.corp/other/orgs/acme/teams/platform/members?page=2":             false,
+		"https://ghes.corp/api/v3/../../other/x?page=2":                               false,
+		"http://ghes.corp/api/v3/orgs/acme/teams/platform/members?page=2":             false,
+		"https://ghes.corp:8443/api/v3/orgs/acme/teams/platform/members?page=2":       false,
+		"https://u@ghes.corp/api/v3/orgs/acme/teams/platform/members?page=2":          false,
+		"https://api.github.com/orgs/acme/teams/platform/members?per_page=100&page=2": false,
+	} {
+		var paths []string
+		c := testClientAt(t, ghes, func(w http.ResponseWriter, r *http.Request) {
+			paths = append(paths, r.URL.Path)
+			if r.URL.Query().Get("page") == "" {
+				w.Header().Set("Link", "<"+next+`>; rel="next"`)
+				fmt.Fprint(w, `[{"login":"alice"}]`)
+				return
+			}
+			fmt.Fprint(w, `[{"login":"bob"}]`)
+		})
+		got, err := c.TeamMembers("acme/platform")
+		if paths[0] != "/api/v3/orgs/acme/teams/platform/members" {
+			t.Errorf("first request path %q", paths[0])
+		}
+		if ok && (err != nil || strings.Join(got, ",") != "alice,bob") {
+			t.Errorf("%s: got %v %v", next, got, err)
+		}
+		if !ok && (err == nil || !strings.Contains(err.Error(), "next-page link")) {
+			t.Errorf("%s: want refusal, got %v %v", next, got, err)
+		}
+	}
+}
+
+func TestGHESRequestsUseAPIBase(t *testing.T) {
+	c := testClientAt(t, ghhost.ForHost("ghes.corp:8443"), func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "ghes.corp:8443" || r.URL.Path != "/api/v3/repos/acme/widgets" {
+			t.Errorf("request %s %s", r.Host, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "token tok" {
+			t.Errorf("authorization %q", got)
+		}
+		fmt.Fprint(w, `{"private":true}`)
+	})
+	if p, err := c.RepoPrivate("acme/widgets"); err != nil || !p {
+		t.Fatalf("got %v %v", p, err)
+	}
+}
+
+func TestToken(t *testing.T) {
+	for name, tc := range map[string]struct {
+		host    string
+		env     map[string]string
+		gh      string
+		want    string
+		wantArg string
+	}{
+		"github token":       {"github.com", map[string]string{"GITHUB_TOKEN": "a", "GH_TOKEN": "b"}, "c", "a", ""},
+		"gh token":           {"github.com", map[string]string{"GH_TOKEN": "b", "GH_ENTERPRISE_TOKEN": "e"}, "c", "b", ""},
+		"enterprise ignored": {"github.com", map[string]string{"GH_ENTERPRISE_TOKEN": "e"}, "c", "c", "github.com"},
+		"ghes github token":  {"ghes.corp", map[string]string{"GITHUB_TOKEN": "a", "GH_ENTERPRISE_TOKEN": "e"}, "c", "a", ""},
+		"gh enterprise":      {"ghes.corp", map[string]string{"GH_ENTERPRISE_TOKEN": "e", "GITHUB_ENTERPRISE_TOKEN": "f"}, "c", "e", ""},
+		"github enterprise":  {"ghes.corp", map[string]string{"GITHUB_ENTERPRISE_TOKEN": "f"}, "c", "f", ""},
+		"gh auth for ghes":   {"ghes.corp:8443", nil, "c\n", "c", "ghes.corp:8443"},
+		"none":               {"ghes.corp", nil, "", "", "ghes.corp"},
+	} {
+		var hostArg string
+		got, err := token(ghhost.ForHost(tc.host), func(k string) string { return tc.env[k] }, func(h string) (string, error) {
+			hostArg = h
+			if tc.gh == "" {
+				return "", errors.New("not logged in")
+			}
+			return tc.gh, nil
+		})
+		if got != tc.want || hostArg != tc.wantArg || (tc.want == "") != (err != nil) {
+			t.Errorf("%s: got %q %v (gh --hostname %q)", name, got, err, hostArg)
+		}
 	}
 }
 
@@ -240,7 +328,7 @@ func TestOrgTokenOnlyForTeams(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c, err := newClient("tok", "orgtok", toServer{srv})
+	c, err := newClient(ghhost.ForHost("github.com"), "tok", "orgtok", toServer{srv})
 	if err != nil {
 		t.Fatal(err)
 	}

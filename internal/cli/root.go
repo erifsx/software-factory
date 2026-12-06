@@ -15,6 +15,7 @@ func NewRoot(out io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.PersistentFlags().String("host", "", "GitHub host, e.g. github.com or ghes.example.com[:port] (default: $GH_HOST, $GITHUB_SERVER_URL, the origin remote's host, else github.com)")
 	root.SetOut(out)
 	root.SetErr(out)
 	root.AddCommand(newVersionCmd())

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"software-factory/internal/config"
+	"software-factory/internal/ghhost"
 	"software-factory/internal/github"
 )
 
@@ -59,6 +60,7 @@ func healthy(t *testing.T) (Env, *config.Config) {
 		Repo:   "a/b",
 		Branch: "main",
 		GH:     gh,
+		Host:   ghhost.ForHost("github.com"),
 		Root:   root,
 	}, config.Default()
 }
@@ -255,6 +257,31 @@ func TestEnforcement(t *testing.T) {
 			}
 			r := find(t, Run(env, cfg), "enforcement")
 			if r.Status != tc.want || !strings.Contains(r.Detail, tc.detail) {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+}
+
+func TestHostCheck(t *testing.T) {
+	for name, tc := range map[string]struct {
+		host   ghhost.Host
+		err    error
+		want   Status
+		detail string
+	}{
+		"github.com": {ghhost.ForHost("github.com"), nil, OK, "github.com (API https://api.github.com/)"},
+		"ghe.com":    {ghhost.ForHost("acme.ghe.com"), nil, OK, "acme.ghe.com (API https://api.acme.ghe.com/)"},
+		"ghes": {ghhost.ForHost("ghes.corp.example"), nil, Warn,
+			"ghes.corp.example (API https://ghes.corp.example/api/v3/); GitHub Enterprise Server: ensure actions/checkout and actions/setup-go are available on this instance"},
+		"error":   {ghhost.Host{}, errors.New("GH_HOST: bad"), Fail, "GH_HOST: bad"},
+		"unknown": {ghhost.Host{}, nil, Warn, "unknown"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env, cfg := healthy(t)
+			env.Host, env.HostErr = tc.host, tc.err
+			r := find(t, Run(env, cfg), "github host")
+			if r.Status != tc.want || r.Detail != tc.detail {
 				t.Fatalf("%+v", r)
 			}
 		})

@@ -1,6 +1,8 @@
 # Re-creates the "factory/frame" check run when a ratify signature is posted as a PR
 # comment. issue_comment runs the default branch's copy of this workflow; it
 # never checks out PR code.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
 name: frame-verify
 on:
   issue_comment:

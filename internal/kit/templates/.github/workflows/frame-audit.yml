@@ -1,5 +1,7 @@
 # Post-merge audit: opens an issue if a frame change lands on the default
 # branch without a valid signature. Uses the API only; no checkout.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
 name: frame-audit
 on:
   push:

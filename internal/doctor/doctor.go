@@ -16,6 +16,7 @@ import (
 
 	"software-factory/internal/config"
 	"software-factory/internal/frame"
+	"software-factory/internal/ghhost"
 	"software-factory/internal/github"
 	"software-factory/internal/ratify"
 )
@@ -47,6 +48,9 @@ type Env struct {
 	// ask GH for the default branch). GH is nil when no client could be made.
 	Repo, Branch string
 	GH           github.Client
+	// Host is the resolved GitHub instance; HostErr is set if resolving failed.
+	Host    ghhost.Host
+	HostErr error
 	// Root is the repo top-level ("" when not in a git repo). ConfigErr is the
 	// error from loading .factory/config.yaml, if any.
 	Root      string
@@ -142,8 +146,27 @@ func Run(env Env, cfg *config.Config) []Result {
 
 	rs = append(rs, configChecks(env, cfg)...)
 	rs = append(rs, signersCheck(env, signers, haveSigners))
+	rs = append(rs, hostCheck(env))
 	rs = append(rs, enforcement(env))
 	return rs
+}
+
+// ghesNote warns that Actions on GitHub Enterprise Server only has the actions
+// the instance provides.
+const ghesNote = "GitHub Enterprise Server: ensure actions/checkout and actions/setup-go are available on this instance"
+
+func hostCheck(env Env) Result {
+	const name = "github host"
+	switch h := env.Host; {
+	case env.HostErr != nil:
+		return Result{name, Fail, env.HostErr.Error(), "pass --host <host>, or fix $GH_HOST / $GITHUB_SERVER_URL"}
+	case h.Web == "":
+		return Result{name, Warn, "unknown", "pass --host <host>"}
+	case h.IsServer():
+		return Result{name, Warn, fmt.Sprintf("%s (API %s); %s", h.Web, h.APIBase, ghesNote), ""}
+	default:
+		return Result{name, OK, fmt.Sprintf("%s (API %s)", h.Web, h.APIBase), ""}
+	}
 }
 
 func exists(env Env, path string) bool {

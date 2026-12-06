@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"software-factory/internal/frame"
+	"software-factory/internal/ghhost"
 	"software-factory/internal/gitdiff"
 	"software-factory/internal/github"
 	"software-factory/internal/ratify"
@@ -98,7 +99,7 @@ func pathList(paths []string) string {
 }
 
 // openAuditIssue reports unsigned frame paths. pr is 0 for a direct push.
-func openAuditIssue(c github.Client, repo, branch, after string, pr int, paths, notes []string) error {
+func openAuditIssue(c github.Client, host ghhost.Host, repo, branch, after string, pr int, paths, notes []string) error {
 	title := "Unsigned frame change landed: " + shortSHA(after)
 	if pr != 0 {
 		title += fmt.Sprintf(" (PR #%d)", pr)
@@ -114,15 +115,15 @@ func openAuditIssue(c github.Client, repo, branch, after string, pr int, paths, 
 	if pr == 0 {
 		b.WriteString("It was pushed directly (no pull request).\n\n")
 	} else {
-		fmt.Fprintf(&b, "It landed through pull request #%d: https://github.com/%s/pull/%d\n\n", pr, repo, pr)
+		fmt.Fprintf(&b, "It landed through pull request #%d: %s\n\n", pr, host.WebURL("%s/pull/%d", repo, pr))
 	}
 	b.WriteString("Frame paths without a valid signature:\n\n")
 	b.WriteString(pathList(paths))
 	for _, n := range notes {
 		fmt.Fprintf(&b, "\n%s\n", n)
 	}
-	fmt.Fprintf(&b, "\nCommit: https://github.com/%s/commit/%s\n", repo, after)
-	fmt.Fprintf(&b, "Break-glass procedure: https://github.com/%s/blob/%s/%s\n", repo, after, breakGlassDoc)
+	fmt.Fprintf(&b, "\nCommit: %s\n", host.WebURL("%s/commit/%s", repo, after))
+	fmt.Fprintf(&b, "Break-glass procedure: %s\n", host.WebURL("%s/blob/%s/%s", repo, after, breakGlassDoc))
 	return c.OpenIssue(repo, title, b.String(), auditLabel)
 }
 
@@ -150,11 +151,12 @@ func newFrameAuditCmd() *cobra.Command {
 				fmt.Fprintln(cmd.OutOrStdout(), "no previous commit; skipping audit")
 				return nil
 			}
-			repo, err := resolveRepo(repoFlag)
+			tg, err := resolveTarget(cmd, repoFlag, "")
 			if err != nil {
 				return usageErr(cmd, err)
 			}
-			client, err := newGitHubClient()
+			repo := tg.repo
+			client, err := newGitHubClient(tg.host)
 			if err != nil {
 				return fail(cmd, err)
 			}
@@ -163,7 +165,7 @@ func newFrameAuditCmd() *cobra.Command {
 					return fail(cmd, err)
 				}
 			}
-			n, err := runAudit(cmd, client, repo, branch, before, after)
+			n, err := runAudit(cmd, client, tg.host, repo, branch, before, after)
 			if err != nil {
 				return fail(cmd, err)
 			}
@@ -182,7 +184,7 @@ func newFrameAuditCmd() *cobra.Command {
 }
 
 // runAudit returns the number of issues opened.
-func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after string) (int, error) {
+func runAudit(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, branch, before, after string) (int, error) {
 	changes, err := c.Compare(repo, before, after)
 	if err != nil {
 		return 0, err
@@ -296,7 +298,7 @@ func runAudit(cmd *cobra.Command, c github.Client, repo, branch, before, after s
 		reports = append(reports, report{paths: uncovered, notes: notes})
 	}
 	for _, r := range reports {
-		if err := openAuditIssue(c, repo, branch, after, r.pr, r.paths, r.notes); err != nil {
+		if err := openAuditIssue(c, host, repo, branch, after, r.pr, r.paths, r.notes); err != nil {
 			return 0, fmt.Errorf("opening the audit issue: %w", err)
 		}
 	}

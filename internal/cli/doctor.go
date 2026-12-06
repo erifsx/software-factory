@@ -50,10 +50,13 @@ func newDoctorCmd() *cobra.Command {
 			} else if cfg, env.ConfigErr = config.Load(env.Root); env.ConfigErr != nil {
 				cfg = nil
 			}
-			if repo, err := resolveRepo(repoFlag); err == nil {
-				env.Repo = repo
-				if gh, err := newGitHubClient(); err == nil {
-					env.GH = gh
+			origin := lazyOrigin(dir)
+			if env.Host, env.HostErr = resolveHost(cmd, origin); env.HostErr == nil {
+				if repo, err := resolveRepo(repoFlag, origin); err == nil {
+					env.Repo = repo
+					if gh, err := newGitHubClient(env.Host); err == nil {
+						env.GH = gh
+					}
 				}
 			}
 			rs := doctor.Run(env, cfg)
@@ -64,7 +67,7 @@ func newDoctorCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&repoFlag, "repo", "", "repository owner/name (default: origin remote)")
+	c.Flags().StringVar(&repoFlag, "repo", "", "repository owner/name (default: $GITHUB_REPOSITORY or the origin remote of --repo-dir)")
 	c.Flags().StringVar(&repoDir, "repo-dir", "", "repository directory (default: current directory)")
 	return c
 }

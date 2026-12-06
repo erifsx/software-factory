@@ -76,6 +76,33 @@ func TestAuditDirectPush(t *testing.T) {
 	}
 }
 
+func TestAuditIssueLinksUseHost(t *testing.T) {
+	f := auditFake(t, ".factory/rules.json")
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	t.Setenv("GITHUB_REF_NAME", "")
+	got := useFake(t, f)
+	code, out, errOut := runFactory(t, "--host", "ghes.corp.example:8443", "frame", "audit", "--before", aBefore, "--after", aAfter, "--repo", tRepo)
+	if code != 0 {
+		t.Fatalf("exit %d: %s%s", code, out, errOut)
+	}
+	is := oneIssue(t, f)
+	for _, want := range []string{
+		"https://ghes.corp.example:8443/acme/widgets/pull/7",
+		"https://ghes.corp.example:8443/acme/widgets/commit/" + aAfter,
+		"https://ghes.corp.example:8443/acme/widgets/blob/" + aAfter + "/docs/factory/break-glass.md",
+	} {
+		if !strings.Contains(is.Body, want) {
+			t.Errorf("body lacks %q:\n%s", want, is.Body)
+		}
+	}
+	if strings.Contains(is.Body, "github.com") {
+		t.Errorf("body names github.com:\n%s", is.Body)
+	}
+	if got.Web != "ghes.corp.example:8443" {
+		t.Errorf("client host %+v", *got)
+	}
+}
+
 func TestAuditRatifiedPR(t *testing.T) {
 	k := genKeys(t)
 	f := auditFake(t, ".factory/rules.json")

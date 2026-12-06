@@ -1,5 +1,7 @@
 # Creates the required "factory/frame" check run. Runs the base branch's copy
 # of this workflow (pull_request_target) and never checks out PR code.
+# On GitHub Enterprise Server, actions/setup-go must be available on the
+# instance (synced from github.com or mirrored locally).
 name: frame
 on:
   pull_request_target:

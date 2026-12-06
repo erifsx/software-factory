@@ -16,6 +16,7 @@ import (
 
 	"github.com/cli/go-gh/v2/pkg/api"
 
+	"software-factory/internal/ghhost"
 	"software-factory/internal/gitdiff"
 )
 
@@ -79,7 +80,6 @@ const (
 	// maxCompareFiles is the most files the compare API ever returns; a
 	// comparison listing that many may be truncated.
 	maxCompareFiles = 300
-	apiHost         = "api.github.com"
 )
 
 type treeEntry struct {
@@ -89,61 +89,98 @@ type treeEntry struct {
 	SHA  string `json:"sha"`
 }
 
+// rest sends every request to an API base URL. go-gh derives its base URL
+// from a host name only, so the factory builds absolute URLs itself; that
+// also covers a $GITHUB_API_URL with any path.
+type rest struct {
+	c    *api.RESTClient
+	base *url.URL // with a trailing slash
+}
+
+func (r rest) Get(path string, v any) error { return r.c.Get(r.base.String()+path, v) }
+
+func (r rest) Post(path string, body io.Reader, v any) error {
+	return r.c.Post(r.base.String()+path, body, v)
+}
+
+func (r rest) Delete(path string, v any) error { return r.c.Delete(r.base.String()+path, v) }
+
+func (r rest) Request(method, path string, body io.Reader) (*http.Response, error) {
+	return r.c.Request(method, r.base.String()+path, body)
+}
+
 type restClient struct {
-	api   *api.RESTClient // JSON
-	raw   *api.RESTClient // raw file contents
-	org   *api.RESTClient // team membership (read:org)
+	api   rest // JSON
+	raw   rest // raw file contents
+	org   rest // team membership (read:org)
 	trees map[string][]treeEntry
 }
 
-// NewClient builds a REST client for github.com. The token comes from
-// $GITHUB_TOKEN, else $GH_TOKEN, else `gh auth token`. $FACTORY_ORG_TOKEN, if
-// set, is used only for team membership lookups (it needs read:org), so check
-// runs are still created with the main token: in Actions, the GitHub App
-// token, since personal tokens cannot create check runs.
-func NewClient() (Client, error) {
-	tok, err := token()
+// NewClient builds a REST client for host. The token comes from
+// $GITHUB_TOKEN, else $GH_TOKEN, else (for hosts other than github.com)
+// $GH_ENTERPRISE_TOKEN or $GITHUB_ENTERPRISE_TOKEN, else
+// `gh auth token --hostname <host>`. $FACTORY_ORG_TOKEN, if set, is used only
+// for team membership lookups (it needs read:org), so check runs are still
+// created with the main token: in Actions, the GitHub App token, since
+// personal tokens cannot create check runs.
+func NewClient(host ghhost.Host) (Client, error) {
+	tok, err := token(host, os.Getenv, func(h string) (string, error) {
+		out, err := exec.Command("gh", "auth", "token", "--hostname", h).Output()
+		return string(out), err
+	})
 	if err != nil {
 		return nil, err
 	}
-	return newClient(tok, strings.TrimSpace(os.Getenv("FACTORY_ORG_TOKEN")), nil)
+	return newClient(host, tok, strings.TrimSpace(os.Getenv("FACTORY_ORG_TOKEN")), nil)
 }
 
-func token() (string, error) {
-	for _, v := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
-		if t := strings.TrimSpace(os.Getenv(v)); t != "" {
+// token finds the token for host; ghAuth runs `gh auth token --hostname`.
+func token(host ghhost.Host, env func(string) string, ghAuth func(host string) (string, error)) (string, error) {
+	vars := []string{"GITHUB_TOKEN", "GH_TOKEN"}
+	if host.Web != ghhost.DefaultWeb {
+		vars = append(vars, "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+	}
+	for _, v := range vars {
+		if t := strings.TrimSpace(env(v)); t != "" {
 			return t, nil
 		}
 	}
-	out, err := exec.Command("gh", "auth", "token").Output()
-	if t := strings.TrimSpace(string(out)); err == nil && t != "" {
+	out, err := ghAuth(host.Web)
+	if t := strings.TrimSpace(out); err == nil && t != "" {
 		return t, nil
 	}
-	return "", errors.New("no GitHub token: set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`")
+	return "", fmt.Errorf("no GitHub token for %s: set %s, or run `gh auth login --hostname %s`", host.Web, strings.Join(vars, " or "), host.Web)
 }
 
-// newClient builds a client using tok, and orgTok for team lookups when
-// non-empty.
-func newClient(tok, orgTok string, transport http.RoundTripper) (*restClient, error) {
-	opts := func(t, accept string) api.ClientOptions {
-		return api.ClientOptions{
-			Host:      "github.com",
+// newClient builds a client for host using tok, and orgTok for team lookups
+// when non-empty.
+func newClient(host ghhost.Host, tok, orgTok string, transport http.RoundTripper) (*restClient, error) {
+	base, err := url.Parse(host.APIBase)
+	if err != nil || base.Scheme != "https" || base.Host == "" || !strings.HasSuffix(base.Path, "/") {
+		return nil, fmt.Errorf("invalid GitHub API base %q", host.APIBase)
+	}
+	mk := func(t, accept string) (rest, error) {
+		// The token goes only to the API base host (Host or its subdomains).
+		c, err := api.NewRESTClient(api.ClientOptions{
+			Host:      base.Hostname(),
+			APIHost:   base.Hostname(),
 			AuthToken: t,
 			Transport: transport,
 			Headers:   map[string]string{"Accept": accept},
-		}
+		})
+		return rest{c: c, base: base}, err
 	}
-	j, err := api.NewRESTClient(opts(tok, "application/vnd.github+json"))
+	j, err := mk(tok, "application/vnd.github+json")
 	if err != nil {
 		return nil, err
 	}
-	r, err := api.NewRESTClient(opts(tok, "application/vnd.github.raw+json"))
+	r, err := mk(tok, "application/vnd.github.raw+json")
 	if err != nil {
 		return nil, err
 	}
 	o := j
 	if orgTok != "" {
-		if o, err = api.NewRESTClient(opts(orgTok, "application/vnd.github+json")); err != nil {
+		if o, err = mk(orgTok, "application/vnd.github+json"); err != nil {
 			return nil, err
 		}
 	}
@@ -165,16 +202,32 @@ func isStatus(err error, code int) bool {
 
 var nextLinkRE = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
+// underBase reports whether link is an https URL on the API base host (same
+// port) under the API base path, without dot segments or user info.
+func underBase(base *url.URL, link string) bool {
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, base.Host) ||
+		!strings.HasPrefix(u.Path, base.Path) {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 // getAll fetches every page of a list endpoint, appending each page's items.
-// It follows only next links that point at the GitHub API host.
-func getAll[T any](c *api.RESTClient, path string) ([]T, error) {
+// It follows only next links under the API base URL.
+func getAll[T any](c rest, path string) ([]T, error) {
 	var all []T
-	next := path
+	next := c.base.String() + path
 	for page := 0; next != ""; page++ {
 		if page >= maxPages {
 			return nil, fmt.Errorf("%s: too many pages", path)
 		}
-		resp, err := c.Request(http.MethodGet, next, nil)
+		resp, err := c.c.Request(http.MethodGet, next, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -190,8 +243,7 @@ func getAll[T any](c *api.RESTClient, path string) ([]T, error) {
 		all = append(all, items...)
 		next = ""
 		if m := nextLinkRE.FindStringSubmatch(resp.Header.Get("Link")); m != nil {
-			u, err := url.Parse(m[1])
-			if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, apiHost) {
+			if !underBase(c.base, m[1]) {
 				return nil, fmt.Errorf("%s: refusing next-page link %q", path, m[1])
 			}
 			next = m[1]
