@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -512,10 +513,70 @@ func TestCommentsCarryAuthor(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `[{"body":"one","user":{"login":"alice"}},{"body":"two","user":{"login":"bob"}}]`)
+		fmt.Fprint(w, `[{"id":11,"body":"one","user":{"login":"alice"}},{"id":12,"body":"two","user":{"login":"bob"}}]`)
 	})
 	got, err := c.Comments("acme/widgets", 7)
-	if err != nil || !reflect.DeepEqual(got, []Comment{{Author: "alice", Body: "one"}, {Author: "bob", Body: "two"}}) {
+	if err != nil || !reflect.DeepEqual(got, []Comment{{ID: 11, Author: "alice", Body: "one"}, {ID: 12, Author: "bob", Body: "two"}}) {
 		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestUpdateCommentPatches(t *testing.T) {
+	var method, path, body string
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		method, path, body = r.Method, r.URL.Path, string(b)
+		fmt.Fprint(w, `{}`)
+	})
+	if err := c.UpdateComment("acme/widgets", 42, "new body"); err != nil {
+		t.Fatal(err)
+	}
+	if method != http.MethodPatch || path != "/repos/acme/widgets/issues/comments/42" || body != `{"body":"new body"}` {
+		t.Fatalf("%s %s %s", method, path, body)
+	}
+	if err := c.UpdateComment("acme/widgets", 0, "x"); err == nil {
+		t.Fatal("want an error for comment id 0")
+	}
+}
+
+func TestUpdateCommentHTTPError(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"message":"nope"}`, http.StatusForbidden)
+	})
+	if err := c.UpdateComment("acme/widgets", 42, "x"); !isStatus(err, http.StatusForbidden) {
+		t.Fatalf("want 403, got %v", err)
+	}
+}
+
+func TestAuthenticatedLogin(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"login":"alice"}`)
+	})
+	if got, err := c.AuthenticatedLogin(); err != nil || got != "alice" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestAuthenticatedLoginActionsTokenFallsBackToBot(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"message":"Resource not accessible by integration"}`, http.StatusForbidden)
+	})
+	c.env = func(k string) string {
+		if k == "GITHUB_ACTIONS" {
+			return "true"
+		}
+		return ""
+	}
+	if got, err := c.AuthenticatedLogin(); err != nil || got != ActionsBot {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	// Outside Actions a 403 is an error, not a guess.
+	c.env = func(string) string { return "" }
+	if got, err := c.AuthenticatedLogin(); err == nil {
+		t.Fatalf("want an error outside Actions, got %q", got)
 	}
 }

@@ -23,7 +23,8 @@ func TestFrameFlowHappyPath(t *testing.T) {
 	if c, out, errOut := runFactory(t, signArgs(code, k.alice, "alice")...); c != 0 {
 		t.Fatalf("sign exit %d: %s%s", c, out, errOut)
 	}
-	if len(f.Posted) != 1 || !strings.Contains(f.Posted[0], "alice") {
+	// The first comment is verify's status comment; the second the signature.
+	if len(f.Posted) != 2 || !isStatusComment(f.Posted[0]) || !strings.Contains(f.Posted[1], "alice") {
 		t.Fatalf("posted comments: %+v", f.Posted)
 	}
 
@@ -33,5 +34,8 @@ func TestFrameFlowHappyPath(t *testing.T) {
 	s := lastCheck(t, f)
 	if s.SHA != tHead || s.Conclusion != "success" {
 		t.Fatalf("check run %+v", s)
+	}
+	if sc := statusComments(f); len(sc) != 1 || !strings.Contains(sc[0].Body, "ratified by @alice") {
+		t.Fatalf("status comments %+v", sc)
 	}
 }

@@ -21,6 +21,7 @@ type TeamResolver interface {
 type Status struct {
 	Ratified bool
 	Unsigned []string // changed frame paths lacking a valid owner signature
+	Signers  []string // principals with a valid owner signature, sorted
 }
 
 // Evaluate reports which paths in current.Files are covered by a valid owner
@@ -134,6 +135,10 @@ func Evaluate(f *frame.Frame, current Payload, rs []Ratification, allowedSigners
 			st.Unsigned = append(st.Unsigned, file.Path)
 		}
 	}
+	for _, r := range valid {
+		st.Signers = append(st.Signers, r.Principal)
+	}
+	sort.Strings(st.Signers)
 	sort.Strings(st.Unsigned)
 	st.Ratified = len(st.Unsigned) == 0
 	return st, nil

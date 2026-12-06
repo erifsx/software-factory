@@ -3,8 +3,10 @@ package github
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/erifsx/software-factory/internal/gitdiff"
 )
@@ -27,7 +29,7 @@ type Fake struct {
 	Contents   map[string][]byte
 	Modes      map[string]string // "<mode> <type>"; default "100644 blob"
 	PRComments map[string][]Comment
-	Login      string // author of comments posted through Comment
+	Login      string // author of comments posted through Comment; AuthenticatedLogin's answer
 	Labels     map[string][]string
 	Teams      map[string][]string
 	Commits    map[string][]string // compare key -> commit SHAs
@@ -37,6 +39,8 @@ type Fake struct {
 	CheckRuns  []CheckRunCall
 	Issues     []IssueCall
 	Posted     []string // bodies posted through Comment
+	Updated    []string // bodies set through UpdateComment
+	nextID     int64
 	Calls      []string // method names, in call order
 	Err        map[string]error
 	// Hook, when set, runs at the start of every method with its name.
@@ -155,9 +159,12 @@ func (f *Fake) FileAt(repo, ref, path string) ([]byte, bool, error) {
 	return slices.Clone(b), ok, nil
 }
 
-// AddComment adds a comment by author to PR n without recording a call.
-func (f *Fake) AddComment(repo string, n int, author, body string) {
-	f.PRComments[Key(repo, n)] = append(f.PRComments[Key(repo, n)], Comment{Author: author, Body: body})
+// AddComment adds a comment by author to PR n without recording a call and
+// returns its ID.
+func (f *Fake) AddComment(repo string, n int, author, body string) int64 {
+	f.nextID++
+	f.PRComments[Key(repo, n)] = append(f.PRComments[Key(repo, n)], Comment{ID: f.nextID, Author: author, Body: body})
+	return f.nextID
 }
 
 func (f *Fake) Comments(repo string, n int) ([]Comment, error) {
@@ -174,6 +181,35 @@ func (f *Fake) Comment(repo string, n int, body string) error {
 	f.Posted = append(f.Posted, body)
 	f.AddComment(repo, n, f.Login, body)
 	return nil
+}
+
+func (f *Fake) UpdateComment(repo string, commentID int64, body string) error {
+	if err := f.call("UpdateComment"); err != nil {
+		return err
+	}
+	for k, cs := range f.PRComments {
+		if !strings.HasPrefix(k, repo+"#") {
+			continue
+		}
+		for i := range cs {
+			if cs[i].ID == commentID {
+				cs[i].Body = body
+				f.Updated = append(f.Updated, body)
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("comment %d not found in %s", commentID, repo)
+}
+
+func (f *Fake) AuthenticatedLogin() (string, error) {
+	if err := f.call("AuthenticatedLogin"); err != nil {
+		return "", err
+	}
+	if f.Login == "" {
+		return "", errors.New("fake: no Login set")
+	}
+	return f.Login, nil
 }
 
 func (f *Fake) CreateCheckRun(repo, sha, name, conclusion, title, summary string) error {

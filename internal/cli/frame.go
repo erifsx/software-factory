@@ -629,19 +629,35 @@ func evaluatePR(c github.Client, repo string, n int, pf prFrame) (ratify.Status,
 }
 
 // verdict turns evaluatePR into a check run conclusion. The summary is the
-// check run body; for failures it lists every unsigned path.
-func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, err error) {
+// check run body; for failures it lists every unsigned path. st is the
+// evaluation (zero when the PR changes no frame files).
+func verdict(c github.Client, repo string, n int, pf prFrame) (conclusion, title, summary string, st ratify.Status, err error) {
 	if len(pf.payload.Files) == 0 {
-		return "success", "no frame changes", "This pull request changes no frame files.", nil
+		return "success", "no frame changes", "This pull request changes no frame files.", st, nil
 	}
-	st, err := evaluatePR(c, repo, n, pf)
+	st, err = evaluatePR(c, repo, n, pf)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", st, err
 	}
 	if st.Ratified {
-		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", nil
+		return "success", "frame changes ratified", "Every frame change carries a valid owner signature.", st, nil
 	}
-	return "failure", unsignedDescription(st.Unsigned), unsignedSummary(n, st.Unsigned), nil
+	return "failure", unsignedDescription(st.Unsigned), unsignedSummary(n, st.Unsigned), st, nil
+}
+
+// statusComment builds the sticky status comment for a verdict.
+func statusComment(n int, pf prFrame, st ratify.Status) (statusKind, string, error) {
+	if len(pf.payload.Files) == 0 {
+		return statusNone, noFrameStatusBody(), nil
+	}
+	code, err := pf.payload.Code()
+	if err != nil {
+		return 0, "", err
+	}
+	if st.Ratified {
+		return statusRatified, ratifiedStatusBody(code, st.Signers), nil
+	}
+	return statusUnsigned, unsignedStatusBody(n, code, pf.base, st.Unsigned), nil
 }
 
 // unsignedSummary lists unsigned paths for the check run body, within
@@ -674,7 +690,9 @@ func newFrameVerifyCmd() *cobra.Command {
 		Short: "Set the factory/frame check run of a PR from its ratification comments (CI)",
 		Long: "Evaluate a PR's frame changes against owner signatures, using CODEOWNERS and\n" +
 			".factory/allowed_signers from the base SHA. Creates a factory/frame check run on\n" +
-			"the head SHA and the factory:frame-unsigned label. Exits 0 whatever the verdict;\n" +
+			"the head SHA and the factory:frame-unsigned label, then keeps one status comment\n" +
+			"on the PR up to date (created only when changes are unsigned; a comment failure\n" +
+			"only warns). Exits 0 whatever the verdict;\n" +
 			"exit 3 on internal errors.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
@@ -720,7 +738,7 @@ func newFrameVerifyCmd() *cobra.Command {
 			if m := pf.base.MissingRequired(); len(m) > 0 {
 				return internal(fmt.Errorf("%w: %s", errBaseMissing, strings.Join(m, ", ")))
 			}
-			state, desc, summary, err := verdict(client, repo, n, pf)
+			state, desc, summary, st, err := verdict(client, repo, n, pf)
 			if err != nil {
 				return internal(err)
 			}
@@ -739,6 +757,15 @@ func newFrameVerifyCmd() *cobra.Command {
 				return fail(cmd, fmt.Errorf("creating the %s check run failed: %w", checkName, err))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", state, desc)
+			// The check run is the source of truth; the status comment is a
+			// courtesy, so its failures only warn.
+			kind, body, err := statusComment(n, pf, st)
+			if err == nil {
+				err = upsertStatusComment(client, repo, n, kind, body)
+			}
+			if err != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "%s: warning: updating the frame status comment failed: %v\n", cmd.CommandPath(), err)
+			}
 			return nil
 		},
 	}
