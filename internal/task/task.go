@@ -340,7 +340,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 			Timeout: remaining(), Image: image, Name: containerName(r.out.RunID, string(mode)), Sandbox: r.kind,
 		})
 		if res.Blocked != "" {
-			r.out.Blocked = strings.TrimSpace(d.Red.String(res.Blocked))
+			r.out.Blocked = strings.TrimSpace(StripControl(d.Red.String(res.Blocked)))
 			r.logf("%s phase blocked; worktree kept at %s", mode, wt)
 			return nil
 		}
@@ -349,7 +349,7 @@ func (r *run) execute(ctx context.Context, wt string) error {
 		}
 		if res.IsError || res.ExitCode != 0 {
 			return fmt.Errorf("%s phase: agent %s failed (exit %d, subtype %q): %s",
-				mode, name, res.ExitCode, res.Subtype, truncate(d.Red.String(res.Summary), 500))
+				mode, name, res.ExitCode, StripControl(res.Subtype), truncate(StripControl(d.Red.String(res.Summary)), 500))
 		}
 		summary = res.Summary
 	}
@@ -689,9 +689,9 @@ func (r *run) verify(ctx context.Context, wt, image, command string, secrets map
 	case runErr != nil:
 		return fmt.Errorf("verify: %w", runErr)
 	case res.TimedOut:
-		return fmt.Errorf("verify timed out; last %d lines:\n%s", verifyTail, tail.String())
+		return fmt.Errorf("verify timed out; last %d lines:\n%s", verifyTail, StripControl(tail.String()))
 	case res.ExitCode != 0:
-		return fmt.Errorf("verify failed (exit %d); last %d lines:\n%s", res.ExitCode, verifyTail, tail.String())
+		return fmt.Errorf("verify failed (exit %d); last %d lines:\n%s", res.ExitCode, verifyTail, StripControl(tail.String()))
 	}
 	return nil
 }
@@ -705,9 +705,10 @@ type redactedError struct {
 func (e *redactedError) Error() string { return e.msg }
 func (e *redactedError) Unwrap() error { return e.err }
 
-// fail redacts err and, when the worktree exists, says it was kept.
+// fail redacts err, strips control characters (errors quote git and agent
+// output) and, when the worktree exists, says it was kept.
 func (r *run) fail(err error) error {
-	msg := r.d.Red.String(err.Error())
+	msg := StripControl(r.d.Red.String(err.Error()))
 	if r.out.Worktree != "" {
 		msg += "\n(worktree kept at " + r.out.Worktree + ")"
 		r.logf("failed; worktree kept at %s", r.out.Worktree)
@@ -1116,6 +1117,26 @@ func (t *lineTail) String() string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// StripControl removes control and format characters, and invalid UTF-8
+// bytes, from agent-controlled text before it reaches a terminal, so ESC,
+// OSC and CSI sequences, carriage returns and bidi overrides cannot rewrite
+// the screen. Newlines and tabs are kept. Redact before stripping: a secret
+// is matched on its raw bytes.
+func StripControl(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		i += n
+		switch {
+		case r == '\n' || r == '\t':
+		case r == utf8.RuneError && n == 1, unicode.IsControl(r), unicode.Is(unicode.Cf, r):
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // display quotes text containing control or format characters so crafted

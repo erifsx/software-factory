@@ -1039,3 +1039,54 @@ func TestTaskCancelCleansUp(t *testing.T) {
 		t.Error("pushed after cancel")
 	}
 }
+
+const esc = "\x1b]0;pwned\x07\x1b[2J\r\x9b\u009b"
+
+func assertNoControl(t *testing.T, what, s string) {
+	t.Helper()
+	if strings.ContainsAny(s, "\x1b\x07\r\u009b") || strings.Contains(s, "\x9b") {
+		t.Errorf("%s holds control characters: %q", what, s)
+	}
+}
+
+func TestStripControl(t *testing.T) {
+	got := StripControl("a\x1b[31mb\tc\nd\re\x07‮f\x9b")
+	if got != "a[31mb\tc\nde"+"f" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTaskAgentTextIsStripped(t *testing.T) {
+	h := newHarness(t, goodBody)
+	h.runner.hooks["plan"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		put(t, s.Worktree, ".factory-run/blocked.md", "need"+esc+" help\n")
+		return agentJSON("blocked"), 0
+	}
+	out, err := h.run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertNoControl(t, "Blocked", out.Blocked)
+	if !strings.Contains(out.Blocked, "help") {
+		t.Errorf("Blocked %q", out.Blocked)
+	}
+
+	h = newHarness(t, goodBody)
+	h.runner.hooks["implement"] = func(t *testing.T, s sandbox.Spec) (string, int) {
+		b, _ := json.Marshal(map[string]any{"summary": "gave up" + esc, "is_error": true})
+		return string(b), 0
+	}
+	_, err = h.run()
+	if err == nil || !strings.Contains(err.Error(), "gave up") {
+		t.Fatalf("err %v", err)
+	}
+	assertNoControl(t, "summary error", err.Error())
+
+	h = newHarness(t, goodBody)
+	h.runner.hooks["verify"] = func(t *testing.T, s sandbox.Spec) (string, int) { return "FAIL" + esc + "\n", 1 }
+	_, err = h.run()
+	if err == nil || !strings.Contains(err.Error(), "FAIL") {
+		t.Fatalf("err %v", err)
+	}
+	assertNoControl(t, "verify error", err.Error())
+}

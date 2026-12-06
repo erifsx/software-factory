@@ -159,3 +159,58 @@ func TestHostPushNoPrompt(t *testing.T) {
 		t.Fatalf("env %q", got)
 	}
 }
+
+func TestTaskOutputIsStripped(t *testing.T) {
+	const esc = "\x1b]0;pwned\x07\x1b[2J\r"
+	dir := gitRepo(t, "https://github.com/a/b.git")
+	fakeTask(t, task.Outcome{RunID: "r", Blocked: "need" + esc + " help", Warnings: []string{"w" + esc}}, nil)
+	code, so, se := runFactory(t, "task", "3", "--sandbox", "host", "--repo-dir", dir)
+	if code != 2 || strings.ContainsAny(so+se, "\x1b\x07\r") || !strings.Contains(so, "help") {
+		t.Fatalf("code %d\nstdout %q\nstderr %q", code, so, se)
+	}
+	fakeTask(t, task.Outcome{RunID: "r"}, errors.New("verify failed:\n"+esc+"FAIL"))
+	code, so, se = runFactory(t, "task", "3", "--sandbox", "host", "--repo-dir", dir)
+	if code != 3 || strings.ContainsAny(so+se, "\x1b\x07\r") || !strings.Contains(se, "FAIL") {
+		t.Fatalf("code %d\nstdout %q\nstderr %q", code, so, se)
+	}
+}
+
+func TestTaskRepoMustMatchOrigin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		origin string
+		args   []string
+		want   []string
+	}{
+		"other repo":   {"https://github.com/a/b.git", []string{"--repo", "c/d"}, []string{"a/b", "c/d"}},
+		"other host":   {"https://github.com/a/b.git", []string{"--host", "ghes.example.com"}, []string{"github.com", "ghes.example.com"}},
+		"not a remote": {"/some/local/path", []string{"--repo", "a/b"}, []string{"origin"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeTask(t, task.Outcome{PR: 1}, nil)
+			called := false
+			taskRun = func(context.Context, task.Options, task.Deps) (task.Outcome, error) {
+				called = true
+				return task.Outcome{PR: 1}, nil
+			}
+			dir := gitRepo(t, tc.origin)
+			code, _, se := runFactory(t, append([]string{"task", "3", "--sandbox", "host", "--repo-dir", dir}, tc.args...)...)
+			if code != 3 || called {
+				t.Fatalf("code %d called %v %q", code, called, se)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(se, w) {
+					t.Errorf("stderr lacks %q: %q", w, se)
+				}
+			}
+		})
+	}
+	// Case differences are not a mismatch.
+	got := fakeTask(t, task.Outcome{PR: 1}, nil)
+	dir := gitRepo(t, "git@GitHub.com:Acme/Widgets.git")
+	if code, so, se := runFactory(t, "task", "3", "--sandbox", "host", "--repo-dir", dir, "--repo", "acme/widgets"); code != 0 {
+		t.Fatalf("code %d %s %s", code, so, se)
+	}
+	if got.Repo != "acme/widgets" {
+		t.Fatalf("repo %q", got.Repo)
+	}
+}
