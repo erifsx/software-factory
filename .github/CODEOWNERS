@@ -15,4 +15,9 @@
 /.githooks/ @erifsx
 /CLAUDE.md @erifsx
 /docs/factory/ @erifsx
+# This repo is the factory itself: its own gate code is part of the frame.
+/cmd/ @erifsx
+/internal/ @erifsx
+/go.mod @erifsx
+/go.sum @erifsx
 # factory:frame-end
