@@ -43,3 +43,5 @@ repository runs as that same app, so:
   `.github/workflows/**` to the frame owner.
 - A repo admin can always bypass the frame (that is what this page relies on).
   The post-merge audit makes such bypasses visible; it cannot prevent them.
+
+<!-- Status-comment demo: signed frame change. -->
