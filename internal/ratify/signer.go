@@ -170,3 +170,6 @@ func Verify(data, sig []byte, allowedSigners []byte, principal string) error {
 	}
 	return nil
 }
+
+// ValidPrincipal reports whether s is a valid GitHub login usable as a principal.
+func ValidPrincipal(s string) bool { return principalRE.MatchString(s) }
