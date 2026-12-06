@@ -25,6 +25,12 @@ type ExitError struct {
 
 func (e *ExitError) Error() string { return e.Msg }
 
+// usageErr reports a usage problem on stderr and maps it to exit code 3.
+func usageErr(cmd *cobra.Command, err error) error {
+	fmt.Fprintf(cmd.ErrOrStderr(), "factory frame check: %v\n", err)
+	return &ExitError{Code: exitConfig, Msg: err.Error()}
+}
+
 func newFrameCmd() *cobra.Command {
 	c := &cobra.Command{Use: "frame", Short: "Guardrail frame commands"}
 	c.AddCommand(newFrameCheckCmd())
@@ -47,7 +53,12 @@ func newFrameCheckCmd() *cobra.Command {
 		Long: "Check changes against the frame, banned text and JSON pins.\n" +
 			"Default mode is --worktree. Exit codes: 0 clean (frame changes only warn), " +
 			"1 violations, 3 config or frame errors.",
-		Args:          cobra.NoArgs,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return usageErr(cmd, fmt.Errorf("unexpected arguments: %v", args))
+			}
+			return nil
+		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -101,6 +112,7 @@ func newFrameCheckCmd() *cobra.Command {
 			return nil
 		},
 	}
+	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	c.Flags().BoolVar(&staged, "staged", false, "check staged changes")
 	c.Flags().BoolVar(&worktree, "worktree", false, "check staged and unstaged changes (default)")
 	c.Flags().StringVar(&rangeSpec, "range", "", "check a git range such as A...B")

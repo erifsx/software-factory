@@ -195,6 +195,7 @@ func TestCheckConfigErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := newRepo(t)
 			mutate(t, dir)
+			commit(t, dir, "mutate") // rule files are read from the base
 			_, err := Check(dir, gitdiff.Worktree, "")
 			var ce *ConfigError
 			if !errors.As(err, &ce) {
@@ -208,6 +209,7 @@ func TestCheckEmptyRuleFilesAllowed(t *testing.T) {
 	dir := newRepo(t)
 	put(t, dir, ".factory/banned-text.json", `[]`)
 	put(t, dir, ".factory/json-pins.json", `[]`)
+	commit(t, dir, "rules")
 	put(t, dir, "src/a.ts", "// eslint-disable\n")
 	r, err := Check(dir, gitdiff.Worktree, "")
 	if err != nil {
@@ -231,5 +233,143 @@ func TestSplitRange(t *testing.T) {
 		if _, _, _, err := splitRange(bad); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestCheckStagedUnstagedRuleFileCannotSilence(t *testing.T) {
+	dir := newRepo(t)
+	put(t, dir, "src/a.ts", "ok\n// @ts-ignore\n")
+	git(t, dir, "add", "src/a.ts")
+	put(t, dir, ".factory/banned-text.json", `[]`) // untracked, unstaged
+	r, err := Check(dir, gitdiff.Staged, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Violations) != 1 {
+		t.Fatalf("got %+v", r.Violations)
+	}
+}
+
+func TestCheckWorktreeRuleFileCannotSilence(t *testing.T) {
+	dir := newRepo(t)
+	put(t, dir, "src/a.ts", "ok\n// @ts-ignore\n")
+	put(t, dir, ".factory/banned-text.json", `[]`)
+	r, err := Check(dir, gitdiff.Worktree, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Violations) != 1 || !reflect.DeepEqual(r.FrameChanges, []string{".factory/banned-text.json"}) {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestCheckRangeRuleFileOnRightCannotSilence(t *testing.T) {
+	dir := newRepo(t)
+	git(t, dir, "checkout", "-q", "-b", "feat")
+	put(t, dir, ".factory/banned-text.json", `[]`)
+	put(t, dir, "src/a.ts", "ok\n// @ts-ignore\n")
+	commit(t, dir, "loosen")
+	for _, spec := range []string{"main...feat", "main..feat"} {
+		r, err := Check(dir, gitdiff.Range, spec)
+		if err != nil {
+			t.Fatal(spec, err)
+		}
+		if len(r.Violations) != 1 || !reflect.DeepEqual(r.FrameChanges, []string{".factory/banned-text.json"}) {
+			t.Fatalf("%s: %+v", spec, r)
+		}
+	}
+}
+
+func TestCheckNoCommitsUsesHeadSideRules(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	dir := t.TempDir()
+	git(t, dir, "init", "-q", "-b", "main")
+	put(t, dir, ".github/CODEOWNERS", testCodeowners)
+	put(t, dir, ".factory/banned-text.json", `[{"text":"zzz","why":"w"}]`)
+	put(t, dir, "src/a.ts", "// zzz and @ts-ignore\n")
+	git(t, dir, "add", "-A")
+	r, err := Check(dir, gitdiff.Staged, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Violations) != 1 || r.Violations[0].Rule != "zzz" {
+		t.Fatalf("got %+v", r.Violations)
+	}
+}
+
+func TestCheckRangeMergeBaseDiffersFromLeft(t *testing.T) {
+	dir := newRepo(t)
+	git(t, dir, "checkout", "-q", "-b", "feat")
+	put(t, dir, "src/a.ts", "ok\nmore\n")
+	commit(t, dir, "feat")
+	git(t, dir, "checkout", "-q", "main")
+	// main drops eslint.config.js from the frame after the branch point.
+	put(t, dir, ".github/CODEOWNERS", strings.Replace(testCodeowners, "/eslint.config.js @o\n", "", 1))
+	commit(t, dir, "main drops entry")
+	git(t, dir, "checkout", "-q", "feat")
+	put(t, dir, "eslint.config.js", "// eslint-disable\n")
+	commit(t, dir, "feat touches eslint config")
+	// Three-dot: base is the merge-base (still has the entry) so the file is frame.
+	r, err := Check(dir, gitdiff.Range, "main...feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(r.FrameChanges, []string{"eslint.config.js"}) || r.Failed() {
+		t.Fatalf("three-dot: %+v", r)
+	}
+	// Two-dot: left is main itself, whose frame lacks the entry, and the head
+	// CODEOWNERS (feat) still has it; the union still contains it.
+	r, err = Check(dir, gitdiff.Range, "main..feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Failed() {
+		t.Fatalf("two-dot: %+v", r)
+	}
+}
+
+func TestCheckRangePinsReadRightSide(t *testing.T) {
+	dir := newRepo(t)
+	put(t, dir, ".factory/json-pins.json", `[{"files":"tsconfig.json","key":"strict","value":true,"why":"strict"}]`)
+	put(t, dir, "tsconfig.json", `{"strict":true}`)
+	commit(t, dir, "pins")
+	git(t, dir, "checkout", "-q", "-b", "feat")
+	put(t, dir, "tsconfig.json", `{"strict":false}`)
+	commit(t, dir, "weaken")
+	git(t, dir, "checkout", "-q", "main") // worktree is clean/compliant; right side is not
+	r, err := Check(dir, gitdiff.Range, "main..feat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Violations) != 1 || r.Violations[0].Rule != "pin:strict" {
+		t.Fatalf("got %+v", r)
+	}
+}
+
+func TestCheckBaseCodeownersParseFailureIsConfigError(t *testing.T) {
+	dir := newRepo(t)
+	put(t, dir, ".github/CODEOWNERS", "* @o\n") // broken at base
+	commit(t, dir, "break")
+	put(t, dir, ".github/CODEOWNERS", testCodeowners) // fixed in worktree
+	_, err := Check(dir, gitdiff.Worktree, "")
+	var ce *ConfigError
+	if !errors.As(err, &ce) {
+		t.Fatalf("want ConfigError, got %v", err)
+	}
+}
+
+func TestCheckStagedReadsCodeownersFromIndex(t *testing.T) {
+	dir := newRepo(t)
+	put(t, dir, ".github/CODEOWNERS", "* @o\n") // unstaged breakage
+	r, err := Check(dir, gitdiff.Staged, "")
+	if err != nil {
+		t.Fatalf("index CODEOWNERS is fine, got %v", err)
+	}
+	_ = r
+	git(t, dir, "add", ".github/CODEOWNERS")
+	var ce *ConfigError
+	if _, err := Check(dir, gitdiff.Staged, ""); !errors.As(err, &ce) {
+		t.Fatalf("want ConfigError, got %v", err)
 	}
 }

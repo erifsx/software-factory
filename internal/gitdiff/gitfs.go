@@ -1,12 +1,16 @@
 package gitdiff
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
-	"testing/fstest"
+	"time"
 )
 
 // TopLevel resolves the repository root for any directory inside the work tree.
@@ -56,8 +60,9 @@ func MergeBase(repoDir, a, b string) (string, error) {
 }
 
 // WorktreeFS is an fs.FS over the working tree rooted at the repository top
-// level. Symlinks are refused (Open fails) so a pinned file cannot be
-// satisfied by a link that points elsewhere.
+// level. Open refuses a path whose final component is a symlink, so a pinned
+// file cannot be satisfied by a link; intermediate directory symlinks are
+// not checked.
 func WorktreeFS(repoDir string) (fs.FS, error) {
 	top, err := topLevel(repoDir)
 	if err != nil {
@@ -87,7 +92,8 @@ func (n noSymlinkFS) Open(name string) (fs.File, error) {
 // for the index), built from `git ls-tree -r` / `git ls-files -s`. The
 // directory structure is read eagerly; blob contents are read lazily with
 // `git cat-file`. Symlink entries appear as regular files whose content is
-// the link target; submodules are omitted.
+// the link target; submodules are omitted. An index with unmerged entries
+// (stage != 0) is an error.
 func TreeFS(repoDir, ref string) (fs.FS, error) {
 	top, err := topLevel(repoDir)
 	if err != nil {
@@ -105,8 +111,7 @@ func TreeFS(repoDir, ref string) (fs.FS, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := fstest.MapFS{}
-	blobs := map[string]string{}
+	t := &treeFS{top: top, blobs: map[string]string{}, dirs: map[string]map[string]bool{".": {}}}
 	for _, rec := range strings.Split(string(out), "\x00") {
 		if rec == "" {
 			continue
@@ -118,6 +123,9 @@ func TreeFS(repoDir, ref string) (fs.FS, error) {
 		}
 		mode, hash := f[0], ""
 		if ref == "" { // "<mode> <hash> <stage>"
+			if f[2] != "0" {
+				return nil, fmt.Errorf("gitdiff: index has unmerged entry %q (stage %s)", path, f[2])
+			}
 			hash = f[1]
 		} else { // "<mode> <type> <hash>"
 			if f[1] != "blob" {
@@ -125,33 +133,120 @@ func TreeFS(repoDir, ref string) (fs.FS, error) {
 			}
 			hash = f[2]
 		}
-		if mode == "160000" {
+		if mode == "160000" || !fs.ValidPath(path) {
 			continue
 		}
-		m[path] = &fstest.MapFile{Mode: 0o644}
-		blobs[path] = hash
+		t.blobs[path] = hash
+		// Register path in each ancestor directory (isDir=true for dirs).
+		for child := path; child != "."; {
+			parent := pathDir(child)
+			if t.dirs[parent] == nil {
+				t.dirs[parent] = map[string]bool{}
+			}
+			_, seen := t.dirs[parent][pathBase(child)]
+			t.dirs[parent][pathBase(child)] = child != path
+			if seen {
+				break
+			}
+			child = parent
+		}
 	}
-	return &treeFS{top: top, m: m, blobs: blobs}, nil
+	return t, nil
 }
+
+func pathDir(p string) string {
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		return p[:i]
+	}
+	return "."
+}
+
+func pathBase(p string) string { return p[strings.LastIndexByte(p, '/')+1:] }
 
 type treeFS struct {
 	top   string
-	m     fstest.MapFS
-	blobs map[string]string
+	blobs map[string]string          // file path -> blob hash
+	dirs  map[string]map[string]bool // dir path -> child name -> isDir
+}
+
+type nodeInfo struct {
+	name string
+	size int64
+	dir  bool
+}
+
+func (n nodeInfo) Name() string { return n.name }
+func (n nodeInfo) Size() int64  { return n.size }
+func (n nodeInfo) Mode() fs.FileMode {
+	if n.dir {
+		return fs.ModeDir | 0o555
+	}
+	return 0o444
+}
+func (n nodeInfo) ModTime() time.Time         { return time.Time{} }
+func (n nodeInfo) IsDir() bool                { return n.dir }
+func (n nodeInfo) Sys() any                   { return nil }
+func (n nodeInfo) Type() fs.FileMode          { return n.Mode().Type() }
+func (n nodeInfo) Info() (fs.FileInfo, error) { return n, nil }
+
+type blobFile struct {
+	*bytes.Reader
+	info nodeInfo
+}
+
+func (b blobFile) Stat() (fs.FileInfo, error) { return b.info, nil }
+func (b blobFile) Close() error               { return nil }
+
+type dirFile struct {
+	info    nodeInfo
+	entries []fs.DirEntry
+}
+
+func (d *dirFile) Stat() (fs.FileInfo, error) { return d.info, nil }
+func (d *dirFile) Close() error               { return nil }
+func (d *dirFile) Read([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "read", Path: d.info.name, Err: errors.New("is a directory")}
+}
+func (d *dirFile) ReadDir(n int) ([]fs.DirEntry, error) {
+	if n <= 0 {
+		out := d.entries
+		d.entries = nil
+		return out, nil
+	}
+	if len(d.entries) == 0 {
+		return nil, io.EOF
+	}
+	if n > len(d.entries) {
+		n = len(d.entries)
+	}
+	out := d.entries[:n]
+	d.entries = d.entries[n:]
+	return out, nil
 }
 
 func (t *treeFS) Open(name string) (fs.File, error) {
-	hash, isFile := t.blobs[name]
-	if !isFile {
-		return t.m.Open(name) // directory or not-exist
+	if !fs.ValidPath(name) {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
 	}
-	data, err := git(t.top, "cat-file", "blob", hash)
-	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	if hash, ok := t.blobs[name]; ok {
+		data, err := git(t.top, "cat-file", "blob", hash)
+		if err != nil {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+		}
+		return blobFile{bytes.NewReader(data), nodeInfo{name: pathBase(name), size: int64(len(data))}}, nil
 	}
-	cp := fstest.MapFS{name: &fstest.MapFile{Data: data, Mode: 0o644}}
-	return cp.Open(name)
+	kids, ok := t.dirs[name]
+	if !ok {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	names := make([]string, 0, len(kids))
+	for k := range kids {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	d := &dirFile{info: nodeInfo{name: pathBase(name), dir: true}}
+	for _, k := range names {
+		d.entries = append(d.entries, nodeInfo{name: k, dir: kids[k]})
+	}
+	return d, nil
 }
-
-func (t *treeFS) ReadDir(name string) ([]fs.DirEntry, error) { return t.m.ReadDir(name) }
-func (t *treeFS) Stat(name string) (fs.FileInfo, error)      { return t.m.Stat(name) }

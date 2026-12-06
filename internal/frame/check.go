@@ -69,13 +69,14 @@ func frameFrom(data []byte, where string) (*Frame, error) {
 // Check combines the frame, the git diff, banned text and JSON pins.
 //
 // Frame membership (for FrameChanges and for skipping banned-text scanning) is
-// the union of the frame at the base (HEAD for Staged/Worktree, the left side
-// of the range for Range) and the frame in the head state (working tree for
-// Staged/Worktree, the right side of the range for Range), so editing
-// CODEOWNERS to drop entries cannot shrink the frame used to judge that same
-// change. Rule files and CODEOWNERS are read from the head state; pinned JSON
-// is read from the index for Staged, the working tree for Worktree and the
-// right-side ref for Range.
+// the union of the CODEOWNERS frame at the base (HEAD for Staged/Worktree, the
+// left side of the range, or the merge-base for A...B) and in the head state
+// (index for Staged, working tree for Worktree, right side for Range), so
+// editing CODEOWNERS to drop entries cannot shrink the frame used to judge
+// that same change. banned-text.json and json-pins.json are read from the base
+// (only when there is no base, from the head state), so a change cannot loosen
+// the rules that judge it. Pinned JSON content is evaluated against the head
+// state.
 func Check(repoDir string, mode gitdiff.Mode, rangeSpec string) (Report, error) {
 	top, err := gitdiff.TopLevel(repoDir)
 	if err != nil {
@@ -86,16 +87,14 @@ func Check(repoDir string, mode gitdiff.Mode, rangeSpec string) (Report, error) 
 	var baseRef string       // "" means no base frame
 	switch mode {
 	case gitdiff.Staged, gitdiff.Worktree:
-		wt, err := gitdiff.WorktreeFS(top)
-		if err != nil {
-			return Report{}, err
-		}
-		headCfg, pinFS = wt, wt
 		if mode == gitdiff.Staged {
-			if pinFS, err = gitdiff.TreeFS(top, ""); err != nil {
+			if headCfg, err = gitdiff.TreeFS(top, ""); err != nil {
 				return Report{}, err
 			}
+		} else if headCfg, err = gitdiff.WorktreeFS(top); err != nil {
+			return Report{}, err
 		}
+		pinFS = headCfg
 		if gitdiff.HasHead(top) {
 			baseRef = "HEAD"
 		}
@@ -152,21 +151,33 @@ func Check(repoDir string, mode gitdiff.Mode, rangeSpec string) (Report, error) 
 	}
 	member := Union(baseFrame, headFrame)
 
+	// Rule files come from the base so a change cannot loosen the rules used
+	// to judge itself; with no base they come from the head side.
+	readRule := func(path string) ([]byte, bool, error) {
+		if baseRef != "" {
+			return gitdiff.FileAt(top, baseRef, path)
+		}
+		data, err := fs.ReadFile(headCfg, path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return data, err == nil, err
+	}
 	banned := DefaultBanned()
-	if data, err := fs.ReadFile(headCfg, bannedPath); err == nil {
+	if data, ok, err := readRule(bannedPath); err != nil {
+		return Report{}, configErr("cannot read %s: %w", bannedPath, err)
+	} else if ok {
 		if banned, err = LoadBanned(data); err != nil {
 			return Report{}, configErr("%s: %w", bannedPath, err)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return Report{}, configErr("cannot read %s: %w", bannedPath, err)
 	}
 	var pins []Pin
-	if data, err := fs.ReadFile(headCfg, pinsPath); err == nil {
+	if data, ok, err := readRule(pinsPath); err != nil {
+		return Report{}, configErr("cannot read %s: %w", pinsPath, err)
+	} else if ok {
 		if pins, err = LoadPins(data); err != nil {
 			return Report{}, configErr("%s: %w", pinsPath, err)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return Report{}, configErr("cannot read %s: %w", pinsPath, err)
 	}
 
 	changes, err := gitdiff.Changes(top, mode, rangeSpec)

@@ -123,3 +123,11 @@ func TestCLIExitCodes(t *testing.T) {
 		t.Fatalf("flags: code %d", code)
 	}
 }
+
+func TestCLIUsageErrorsExit3(t *testing.T) {
+	for _, args := range [][]string{{"--bogus"}, {"extra"}} {
+		if code, _, _ := runCheck(t, args...); code != 3 {
+			t.Errorf("%v: code %d", args, code)
+		}
+	}
+}
