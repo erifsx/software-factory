@@ -19,6 +19,7 @@ import (
 	"github.com/erifsx/software-factory/internal/ghhost"
 	"github.com/erifsx/software-factory/internal/github"
 	"github.com/erifsx/software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/sandbox"
 	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
@@ -122,6 +123,11 @@ func Run(env Env, cfg *config.Config) []Result {
 		add("docker", Fail, "daemon not reachable", "start Rancher Desktop")
 	} else {
 		add("docker", OK, "daemon reachable", "")
+		if _, err := env.Run("docker", "image", "inspect", sandbox.ImageTag); err != nil {
+			add("docker image", Warn, sandbox.ImageTag+" not built", "factory doctor --build-images")
+		} else {
+			add("docker image", OK, sandbox.ImageTag+" present", "")
+		}
 	}
 
 	rs = append(rs, sshCheck(env))

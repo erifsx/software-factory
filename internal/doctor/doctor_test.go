@@ -381,3 +381,20 @@ func TestSigningConfigCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestDockerImageCheck(t *testing.T) {
+	env, cfg := healthy(t)
+	if r := find(t, Run(env, cfg), "docker image"); r.Status != OK {
+		t.Fatalf("%+v", r)
+	}
+	env.Run = func(name string, args ...string) (string, error) {
+		if name == "docker" && len(args) > 0 && args[0] == "image" {
+			return "", errors.New("exit 1")
+		}
+		return "OpenSSH_10.3p1", nil
+	}
+	r := find(t, Run(env, cfg), "docker image")
+	if r.Status != Warn || r.Fix != "factory doctor --build-images" {
+		t.Fatalf("%+v", r)
+	}
+}
