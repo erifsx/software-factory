@@ -1,0 +1,33 @@
+# Close pull requests from anyone without write access to this repository.
+# Runs from the base branch (pull_request_target) and never checks out or runs PR code.
+# On a personal repository every collaborator has write access, so OWNER / MEMBER /
+# COLLABORATOR author associations are exactly the people who may open PRs here.
+name: restrict-prs
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  restrict:
+    name: restrict-prs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close PRs from non-writers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ASSOC: ${{ github.event.pull_request.author_association }}
+        run: |
+          case "$ASSOC" in
+            OWNER|MEMBER|COLLABORATOR)
+              echo "author association $ASSOC may open pull requests"
+              ;;
+            *)
+              gh pr close "$PR" --repo "$REPO" --comment "Thanks for your interest! This repository only accepts pull requests from collaborators, so this PR has been closed automatically. Feel free to open an issue to discuss ideas."
+              ;;
+          esac
