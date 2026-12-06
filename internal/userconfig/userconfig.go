@@ -11,10 +11,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/ratify"
 )
 
@@ -31,6 +35,34 @@ const MissingRefMsg = "no 1Password key reference: set signing.op_key_ref in ~/.
 // Config is the user-level configuration.
 type Config struct {
 	Signing Signing `yaml:"signing"`
+	// Agents holds per-agent credentials and model, keyed by agent name.
+	Agents map[string]AgentConfig `yaml:"agents"`
+}
+
+// AgentConfig is one agent's per-person settings. Every Env value must be an
+// op://<vault>/<item>/<field> reference; plain secrets are rejected.
+type AgentConfig struct {
+	Env   map[string]string `yaml:"env"`
+	Model string            `yaml:"model"`
+}
+
+// ValidOPFieldRef reports whether s is op://<vault>/<item>/<field> with no
+// query, control characters or empty or space-padded segments.
+func ValidOPFieldRef(s string) bool {
+	rest, ok := strings.CutPrefix(s, "op://")
+	if !ok || strings.ContainsAny(rest, "?#") || strings.ContainsFunc(s, unicode.IsControl) {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" || strings.TrimSpace(p) != p {
+			return false
+		}
+	}
+	return true
 }
 
 // Signing selects the default signer and the 1Password key for the op signer.
@@ -100,6 +132,27 @@ func (c *Config) Validate() error {
 	if r := c.Signing.OPKeyRef; r != "" {
 		if err := ratify.ValidateOPRef(r); err != nil {
 			return fmt.Errorf("signing.op_key_ref: %w", err)
+		}
+	}
+	names := make([]string, 0, len(c.Agents))
+	for n := range c.Agents {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if !slices.Contains(config.KnownAgents, n) {
+			return fmt.Errorf("agents.%s: unknown agent (want one of %s)", n, strings.Join(config.KnownAgents, ", "))
+		}
+		keys := make([]string, 0, len(c.Agents[n].Env))
+		for k := range c.Agents[n].Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if !ValidOPFieldRef(c.Agents[n].Env[k]) {
+				// The value is deliberately not echoed: it may be a pasted secret.
+				return fmt.Errorf("agents.%s.env.%s: must be an op://<vault>/<item>/<field> reference; plain values are not allowed", n, k)
+			}
 		}
 	}
 	return nil
