@@ -285,6 +285,20 @@ any phase ──► factory:blocked (comment explains why + what's needed)
   5. **Unresolved reviewer findings**, with confidence.
   6. **Routine changes**, collapsed.
   7. The run record link.
+- **Comment-based PR review** (owner direction, 2026-12-06: the factory will eventually be driven by review comments).
+  - **Review comments are first-class.** Human and agent reviewers both leave inline comments on lines (`pull_request_review_comment`) and top-level review comments. The factory treats each unresolved thread as a unit of work.
+  - **The loop:**
+    1. A writer leaves comments and submits a review, either "changes requested" or a `/factory fix` comment.
+    2. A fix session gets every unresolved thread, with its file, line and conversation, and pushes fixes.
+    3. The factory replies **in each thread** with what changed (commit link) or why it didn't change anything, and resolves threads it fully addressed.
+    4. Threads it disagrees with stay open, with a short explanation, for the human to decide.
+  - **Agent reviewers post inline too.** Panel findings at major severity or above become inline review comments on the exact lines, alongside the review guide. Nits stay in the guide only, to keep threads quiet.
+  - **Bounded:**
+    - Each review round counts against `review_fix_rounds`.
+    - A thread the factory has already answered twice without the human replying is left alone.
+    - The factory never re-opens a thread a human resolved.
+  - **Writers only:** the "only people with write access can trigger paid work" rule (§5.3) applies to every comment, review and command. A comment from a non-writer never starts an agent run.
+  - **Event volume:** comment-heavy PRs produce many GitHub events. Workflows triggered by comments must use per-run concurrency groups for non-matching comments, so chatter can't cancel or starve real work (see `frame-verify.yml`).
 
 ### 5.5 Frame and signed ratification (Trellis re-implemented in Go)
 
