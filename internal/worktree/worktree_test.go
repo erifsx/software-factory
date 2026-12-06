@@ -1,0 +1,161 @@
+package worktree
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSlug(t *testing.T) {
+	cases := map[string]string{
+		"Add Funnel view!": "add-funnel-view",
+		"../../etc":        "etc",
+		"!!!":              "task",
+		"":                 "task",
+		"Café résumé":      "caf-r-sum",
+		"--a--b--":         "a-b",
+	}
+	for in, want := range cases {
+		if got := Slug(in); got != want {
+			t.Errorf("Slug(%q)=%q want %q", in, got, want)
+		}
+	}
+	long := Slug(strings.Repeat("ab ", 100))
+	if len(long) > 40 || strings.HasSuffix(long, "-") || long == "" {
+		t.Errorf("bad long slug %q", long)
+	}
+	if got := Slug(strings.Repeat("a", 39) + " b"); got != strings.Repeat("a", 39) {
+		t.Errorf("trailing dash not trimmed: %q", got)
+	}
+}
+
+func TestBranch(t *testing.T) {
+	if got := Branch(12, "X"); got != "factory/12-x" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestPath(t *testing.T) {
+	state := t.TempDir()
+	p, err := Path(state, "owner/name", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(state, "factory", "worktrees", "owner-name", "7")
+	if p != want {
+		t.Errorf("got %q want %q", p, want)
+	}
+	for _, bad := range []string{"../x/y", "x", "a/b/c", "a b/c", "a/b;c", "/a/b", ""} {
+		if _, err := Path(state, bad, 1); err == nil {
+			t.Errorf("repo %q accepted", bad)
+		}
+	}
+	if p, err := Path(state, "../x", 1); err == nil && !strings.HasPrefix(p, state+string(filepath.Separator)) {
+		t.Errorf("escaped: %q", p)
+	}
+	for _, n := range []int{0, -1} {
+		if _, err := Path(state, "a/b", n); err == nil {
+			t.Errorf("issue %d accepted", n)
+		}
+	}
+	if _, err := Path("", "a/b", 1); err == nil {
+		t.Error("empty state accepted")
+	}
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func newRepo(t *testing.T) string {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	t.Setenv("GIT_AUTHOR_NAME", "t")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@t")
+	t.Setenv("GIT_COMMITTER_NAME", "t")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@t")
+	d := t.TempDir()
+	git(t, d, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(d, "f"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, d, "add", "f")
+	git(t, d, "commit", "-m", "init")
+	return d
+}
+
+func TestCreateRemove(t *testing.T) {
+	repo := newRepo(t)
+	p := filepath.Join(t.TempDir(), "wt", "1")
+	if err := Create(repo, p, "factory/1-x", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(p, "f")); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(git(t, p, "branch", "--show-current")); got != "factory/1-x" {
+		t.Errorf("branch %q", got)
+	}
+	if err := Create(repo, p, "factory/1-y", "main"); err == nil {
+		t.Error("second create at same path succeeded")
+	}
+	if err := Create(repo, filepath.Join(t.TempDir(), "o"), "factory/1-x", "main"); err == nil {
+		t.Error("duplicate branch succeeded")
+	}
+	if err := Remove(repo, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(p); err == nil {
+		t.Error("path remains")
+	}
+	if strings.Contains(git(t, repo, "worktree", "list"), "wt") {
+		t.Error("worktree still registered")
+	}
+}
+
+func TestCreateRejects(t *testing.T) {
+	repo := newRepo(t)
+	base := t.TempDir()
+	abs := func(n string) string { return filepath.Join(base, n) }
+	if err := Create(repo, "rel/path", "factory/1-a", "main"); err == nil {
+		t.Error("relative path accepted")
+	}
+	for _, b := range []string{"-x", "a..b", "a b", "", "x/", "a~b"} {
+		if err := Create(repo, abs("b"), b, "main"); err == nil {
+			t.Errorf("branch %q accepted", b)
+		}
+	}
+	if err := Create(repo, abs("c"), "factory/1-a", "-main"); err == nil {
+		t.Error("dash base accepted")
+	}
+	// existing dir, file, symlink
+	if err := os.Mkdir(abs("d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs("f"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(abs("nowhere"), abs("l")); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"d", "f", "l"} {
+		if err := Create(repo, abs(n), "factory/1-"+n, "main"); err == nil {
+			t.Errorf("existing %s accepted", n)
+		}
+	}
+	// a dash-leading absolute-looking leaf is fine because path is absolute
+	if err := Create(repo, abs("-dash"), "factory/1-dash", "main"); err != nil {
+		t.Errorf("dash leaf: %v", err)
+	}
+}
