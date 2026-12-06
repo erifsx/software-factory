@@ -19,19 +19,25 @@ import (
 	"software-factory/internal/gitdiff"
 )
 
-// PR is the subset of a pull request the factory needs.
+// PR is the subset of a pull request the factory needs. ChangedFiles is
+// GitHub's count of files changed by the PR.
 type PR struct {
 	Number                    int
 	BaseRef, BaseSHA, HeadSHA string
 	Private                   bool
+	ChangedFiles              int
 }
 
 // Client is the GitHub API surface used by the factory. Repos are "owner/name".
 type Client interface {
 	PR(repo string, n int) (PR, error)
-	// PRFiles lists every changed file (path, old path, status; no lines).
-	// It errors rather than return a truncated list.
-	PRFiles(repo string, n int) ([]gitdiff.Change, error)
+	// Compare lists every file changed between merge-base(base, head) and
+	// head (path, old path, status; no lines). It errors rather than return a
+	// possibly truncated list.
+	Compare(repo, base, head string) ([]gitdiff.Change, error)
+	// Entry returns the git identity "<mode> <type> <oid>" of path at the
+	// commit ref; ok is false if no such entry exists.
+	Entry(repo, ref, path string) (id string, ok bool, err error)
 	// FileAt returns the content of path at ref; ok is false if it does not exist.
 	FileAt(repo, ref, path string) ([]byte, bool, error)
 	Comments(repo string, n int) ([]string, error)
@@ -44,12 +50,26 @@ type Client interface {
 	TeamMembers(team string) ([]string, error) // team is "org/slug"
 }
 
-// maxPages bounds pagination so a misbehaving API cannot loop forever.
-const maxPages = 1000
+const (
+	// maxPages bounds pagination so a misbehaving API cannot loop forever.
+	maxPages = 1000
+	// maxCompareFiles is the most files the compare API ever returns; a
+	// comparison listing that many may be truncated.
+	maxCompareFiles = 300
+	apiHost         = "api.github.com"
+)
+
+type treeEntry struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"`
+	Type string `json:"type"`
+	SHA  string `json:"sha"`
+}
 
 type restClient struct {
-	api *api.RESTClient // JSON
-	raw *api.RESTClient // raw file contents
+	api   *api.RESTClient // JSON
+	raw   *api.RESTClient // raw file contents
+	trees map[string][]treeEntry
 }
 
 // NewClient builds a REST client for github.com. The token comes from
@@ -92,7 +112,7 @@ func newClient(tok string, transport http.RoundTripper) (*restClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &restClient{api: j, raw: r}, nil
+	return &restClient{api: j, raw: r, trees: map[string][]treeEntry{}}, nil
 }
 
 func repoPath(repo string) (string, error) {
@@ -111,6 +131,7 @@ func isStatus(err error, code int) bool {
 var nextLinkRE = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
 // getAll fetches every page of a list endpoint, appending each page's items.
+// It follows only next links that point at the GitHub API host.
 func getAll[T any](c *api.RESTClient, path string) ([]T, error) {
 	var all []T
 	next := path
@@ -134,6 +155,10 @@ func getAll[T any](c *api.RESTClient, path string) ([]T, error) {
 		all = append(all, items...)
 		next = ""
 		if m := nextLinkRE.FindStringSubmatch(resp.Header.Get("Link")); m != nil {
+			u, err := url.Parse(m[1])
+			if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, apiHost) {
+				return nil, fmt.Errorf("%s: refusing next-page link %q", path, m[1])
+			}
 			next = m[1]
 		}
 	}
@@ -155,27 +180,20 @@ type prJSON struct {
 	} `json:"head"`
 }
 
-func (c *restClient) getPR(repo string, n int) (prJSON, error) {
-	rp, err := repoPath(repo)
-	if err != nil {
-		return prJSON{}, err
-	}
-	var p prJSON
-	if err := c.api.Get(fmt.Sprintf("%s/pulls/%d", rp, n), &p); err != nil {
-		return prJSON{}, err
-	}
-	if p.Base.SHA == "" || p.Head.SHA == "" {
-		return prJSON{}, fmt.Errorf("PR %d: response lacks base or head SHA", n)
-	}
-	return p, nil
-}
-
 func (c *restClient) PR(repo string, n int) (PR, error) {
-	p, err := c.getPR(repo, n)
+	rp, err := repoPath(repo)
 	if err != nil {
 		return PR{}, err
 	}
-	return PR{Number: p.Number, BaseRef: p.Base.Ref, BaseSHA: p.Base.SHA, HeadSHA: p.Head.SHA, Private: p.Base.Repo.Private}, nil
+	var p prJSON
+	if err := c.api.Get(fmt.Sprintf("%s/pulls/%d", rp, n), &p); err != nil {
+		return PR{}, err
+	}
+	if p.Base.SHA == "" || p.Head.SHA == "" {
+		return PR{}, fmt.Errorf("PR %d: response lacks base or head SHA", n)
+	}
+	return PR{Number: p.Number, BaseRef: p.Base.Ref, BaseSHA: p.Base.SHA, HeadSHA: p.Head.SHA,
+		Private: p.Base.Repo.Private, ChangedFiles: p.ChangedFiles}, nil
 }
 
 type fileJSON struct {
@@ -184,23 +202,26 @@ type fileJSON struct {
 	PreviousFilename string `json:"previous_filename"`
 }
 
-func (c *restClient) PRFiles(repo string, n int) ([]gitdiff.Change, error) {
-	p, err := c.getPR(repo, n)
+func (c *restClient) Compare(repo, base, head string) ([]gitdiff.Change, error) {
+	rp, err := repoPath(repo)
 	if err != nil {
 		return nil, err
 	}
-	rp, _ := repoPath(repo)
-	files, err := getAll[fileJSON](c.api, fmt.Sprintf("%s/pulls/%d/files?per_page=100", rp, n))
-	if err != nil {
+	var cmp struct {
+		Files []fileJSON `json:"files"`
+	}
+	// The file list is not paginated: it holds at most maxCompareFiles
+	// entries, on the first page. per_page only limits the commit list.
+	if err := c.api.Get(rp+"/compare/"+url.PathEscape(base)+"..."+url.PathEscape(head)+"?per_page=1", &cmp); err != nil {
 		return nil, err
 	}
-	if len(files) < p.ChangedFiles {
-		return nil, fmt.Errorf("PR %d changes %d files but the API listed only %d; refusing to evaluate a partial diff", n, p.ChangedFiles, len(files))
+	if len(cmp.Files) >= maxCompareFiles {
+		return nil, fmt.Errorf("comparison %s...%s lists %d files, the API maximum; refusing to evaluate a possibly partial diff", base, head, len(cmp.Files))
 	}
-	out := make([]gitdiff.Change, 0, len(files))
-	for _, f := range files {
+	out := make([]gitdiff.Change, 0, len(cmp.Files))
+	for _, f := range cmp.Files {
 		if f.Filename == "" {
-			return nil, fmt.Errorf("PR %d: file entry without a filename", n)
+			return nil, fmt.Errorf("comparison %s...%s: file entry without a filename", base, head)
 		}
 		ch := gitdiff.Change{Path: f.Filename}
 		switch f.Status {
@@ -214,14 +235,83 @@ func (c *restClient) PRFiles(repo string, n int) ([]gitdiff.Change, error) {
 			ch.Status = 'R'
 			ch.OldPath = f.PreviousFilename
 			if ch.OldPath == "" {
-				return nil, fmt.Errorf("PR %d: rename of %q without previous_filename", n, f.Filename)
+				return nil, fmt.Errorf("rename of %q without previous_filename", f.Filename)
 			}
 		default:
-			return nil, fmt.Errorf("PR %d: unknown file status %q for %q", n, f.Status, f.Filename)
+			return nil, fmt.Errorf("unknown file status %q for %q", f.Status, f.Filename)
 		}
 		out = append(out, ch)
 	}
 	return out, nil
+}
+
+// tree returns the entries of a tree object; trees are immutable, so they are cached.
+func (c *restClient) tree(rp, sha string) ([]treeEntry, error) {
+	if es, ok := c.trees[sha]; ok {
+		return es, nil
+	}
+	var t struct {
+		Tree      []treeEntry `json:"tree"`
+		Truncated bool        `json:"truncated"`
+	}
+	if err := c.api.Get(rp+"/git/trees/"+url.PathEscape(sha), &t); err != nil {
+		return nil, err
+	}
+	if t.Truncated {
+		return nil, fmt.Errorf("tree %s is truncated by the API", sha)
+	}
+	c.trees[sha] = t.Tree
+	return t.Tree, nil
+}
+
+func (c *restClient) Entry(repo, ref, path string) (string, bool, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return "", false, err
+	}
+	var commit struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := c.api.Get(rp+"/git/commits/"+url.PathEscape(ref), &commit); err != nil {
+		return "", false, err
+	}
+	if commit.Tree.SHA == "" {
+		return "", false, fmt.Errorf("commit %s: response lacks a tree", ref)
+	}
+	sha := commit.Tree.SHA
+	parts := strings.Split(path, "/")
+	for i, name := range parts {
+		if name == "" {
+			return "", false, nil
+		}
+		entries, err := c.tree(rp, sha)
+		if err != nil {
+			return "", false, err
+		}
+		var found *treeEntry
+		for j := range entries {
+			if entries[j].Path == name {
+				found = &entries[j]
+				break
+			}
+		}
+		if found == nil {
+			return "", false, nil
+		}
+		if found.Mode == "" || found.Type == "" || found.SHA == "" {
+			return "", false, fmt.Errorf("tree %s: incomplete entry for %q", sha, name)
+		}
+		if i == len(parts)-1 {
+			return found.Mode + " " + found.Type + " " + found.SHA, true, nil
+		}
+		if found.Type != "tree" {
+			return "", false, nil
+		}
+		sha = found.SHA
+	}
+	return "", false, nil
 }
 
 func escapePath(p string) string {

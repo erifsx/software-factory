@@ -12,8 +12,10 @@ import (
 	"unicode/utf8"
 )
 
-// FileHash records the sha256 hex of a frame file before and after the change.
-// An empty string means the file is absent on that side.
+// FileHash records the identity of a frame path before and after the change:
+// its git tree entry "<mode> <type> <oid>", so content, mode and type (file,
+// symlink, submodule) are all bound. An empty string means the path is absent
+// on that side.
 type FileHash struct{ Path, Before, After string }
 
 // Payload is what a human ratifies.

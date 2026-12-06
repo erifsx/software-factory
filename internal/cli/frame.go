@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,7 +142,11 @@ const (
 	maxDescription     = 140 // GitHub's limit on status descriptions
 )
 
-var errBaseCodeowners = errors.New("base CODEOWNERS missing or invalid")
+var (
+	errBaseCodeowners = errors.New("base CODEOWNERS missing or invalid")
+	errPRChanged      = errors.New("PR changed during check; re-run")
+	errNotRegular     = errors.New("not a regular file")
+)
 
 // prFrame is a PR's frame changes as judged by the frame on its base.
 type prFrame struct {
@@ -154,16 +156,53 @@ type prFrame struct {
 	newlyFramed []string // touched paths framed only by the head CODEOWNERS
 }
 
-// buildPayload derives the ratification payload of PR n. Frame membership and
-// owners come from CODEOWNERS at the base SHA only. On error, the returned
-// prFrame still carries the PR when it could be fetched.
+// readRegular reads path at ref, which must be a regular file if it exists.
+func readRegular(c github.Client, repo, ref, path string) ([]byte, bool, error) {
+	id, ok, err := c.Entry(repo, ref, path)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	if !strings.HasPrefix(id, "100644 blob ") && !strings.HasPrefix(id, "100755 blob ") {
+		return nil, false, fmt.Errorf("%s at %s is %q: %w", path, ref, id, errNotRegular)
+	}
+	b, ok, err := c.FileAt(repo, ref, path)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, fmt.Errorf("%s at %s: listed in the tree but not readable", path, ref)
+	}
+	return b, true, nil
+}
+
+// recheckPR fails if the PR's base or head moved away from pr.
+func recheckPR(c github.Client, repo string, pr github.PR) error {
+	now, err := c.PR(repo, pr.Number)
+	if err != nil {
+		return err
+	}
+	if now.HeadSHA != pr.HeadSHA || now.BaseSHA != pr.BaseSHA {
+		return errPRChanged
+	}
+	return nil
+}
+
+// buildPayload derives the ratification payload of PR n. Every read is pinned
+// to the base and head SHAs fetched once at the start, and the PR is
+// re-fetched at the end to make sure neither moved. Frame membership and owners
+// come from CODEOWNERS at the base SHA only. On error, the returned prFrame
+// still carries the PR when it could be fetched.
 func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	pr, err := c.PR(repo, n)
 	if err != nil {
 		return prFrame{}, err
 	}
+	pr.Number = n
 	pf := prFrame{pr: pr}
-	co, ok, err := c.FileAt(repo, pr.BaseSHA, codeownersPath)
+	co, ok, err := readRegular(c, repo, pr.BaseSHA, codeownersPath)
+	if errors.Is(err, errNotRegular) {
+		return pf, fmt.Errorf("%w: %v", errBaseCodeowners, err)
+	}
 	if err != nil {
 		return pf, err
 	}
@@ -174,9 +213,12 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	if err != nil {
 		return pf, fmt.Errorf("%w: %v", errBaseCodeowners, err)
 	}
-	changes, err := c.PRFiles(repo, n)
+	changes, err := c.Compare(repo, pr.BaseSHA, pr.HeadSHA)
 	if err != nil {
 		return pf, err
+	}
+	if len(changes) < pr.ChangedFiles {
+		return pf, fmt.Errorf("PR changes %d files but the comparison listed only %d; refusing to evaluate a partial diff", pr.ChangedFiles, len(changes))
 	}
 	seen := map[string]bool{}
 	var paths []string
@@ -203,11 +245,11 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 			}
 			continue
 		}
-		before, err := hashAt(c, repo, pr.BaseSHA, p)
+		before, _, err := c.Entry(repo, pr.BaseSHA, p) // "" when absent
 		if err != nil {
 			return pf, err
 		}
-		after, err := hashAt(c, repo, pr.HeadSHA, p)
+		after, _, err := c.Entry(repo, pr.HeadSHA, p)
 		if err != nil {
 			return pf, err
 		}
@@ -216,18 +258,11 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	if _, err := payload.Canonical(); err != nil {
 		return pf, err
 	}
+	if err := recheckPR(c, repo, pr); err != nil {
+		return pf, err
+	}
 	pf.base, pf.payload = base, payload
 	return pf, nil
-}
-
-// hashAt is the hex sha256 of path at ref, or "" when it does not exist.
-func hashAt(c github.Client, repo, ref, path string) (string, error) {
-	b, ok, err := c.FileAt(repo, ref, path)
-	if err != nil || !ok {
-		return "", err
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
 }
 
 var repoRE = regexp.MustCompile(`^[a-z0-9-]+/[a-z0-9._-]+$`)
@@ -326,6 +361,14 @@ func display(p string) string {
 	return p
 }
 
+// identity renders a payload entry identity ("<mode> <type> <oid>").
+func identity(id string) string {
+	if id == "" {
+		return "(absent)"
+	}
+	return id
+}
+
 func formatOwners(owners []frame.Owner) string {
 	if len(owners) == 0 {
 		return "(none: cannot be ratified)"
@@ -396,7 +439,8 @@ func newFrameRatifyCmd() *cobra.Command {
 				}
 				link := fmt.Sprintf("https://github.com/%s/pull/%d/files", repo, n)
 				for _, f := range pf.payload.Files {
-					fmt.Fprintf(out, "%s  owners: %s\n  %s\n", display(f.Path), formatOwners(pf.base.Owners(f.Path)), link)
+					fmt.Fprintf(out, "%s  owners: %s\n  before: %s\n  after:  %s\n  %s\n", display(f.Path),
+						formatOwners(pf.base.Owners(f.Path)), identity(f.Before), identity(f.After), link)
 				}
 				for _, p := range pf.newlyFramed {
 					fmt.Fprintf(out, "newly framed (covered by the CODEOWNERS signature): %s\n", display(p))
@@ -418,7 +462,7 @@ func newFrameRatifyCmd() *cobra.Command {
 			if err != nil {
 				return fail(cmd, err)
 			}
-			allowed, ok, err := client.FileAt(repo, pf.pr.BaseSHA, allowedSignersPath)
+			allowed, ok, err := readRegular(client, repo, pf.pr.BaseSHA, allowedSignersPath)
 			if err != nil {
 				return fail(cmd, err)
 			}
@@ -467,7 +511,7 @@ func verdict(c github.Client, repo string, n int, pf prFrame) (state, desc strin
 	if len(pf.payload.Files) == 0 {
 		return "success", "no frame changes", nil
 	}
-	allowed, _, err := c.FileAt(repo, pf.pr.BaseSHA, allowedSignersPath) // missing: nobody is enrolled
+	allowed, _, err := readRegular(c, repo, pf.pr.BaseSHA, allowedSignersPath) // missing: nobody is enrolled
 	if err != nil {
 		return "", "", err
 	}
@@ -518,8 +562,10 @@ func newFrameVerifyCmd() *cobra.Command {
 			pf, err := buildPayload(client, repo, n)
 			internal := func(err error) error {
 				desc := "frame verification error; see CI logs"
-				if errors.Is(err, errBaseCodeowners) {
-					desc = errBaseCodeowners.Error()
+				for _, known := range []error{errBaseCodeowners, errPRChanged} {
+					if errors.Is(err, known) {
+						desc = known.Error()
+					}
 				}
 				if pf.pr.HeadSHA != "" {
 					if serr := client.SetStatus(repo, pf.pr.HeadSHA, statusContext, "failure", desc); serr != nil {
@@ -541,6 +587,9 @@ func newFrameVerifyCmd() *cobra.Command {
 				err = client.RemoveLabel(repo, n, unsignedLabel)
 			}
 			if err != nil {
+				return internal(err)
+			}
+			if err := recheckPR(client, repo, pf.pr); err != nil {
 				return internal(err)
 			}
 			if err := client.SetStatus(repo, pf.pr.HeadSHA, statusContext, state, desc); err != nil {

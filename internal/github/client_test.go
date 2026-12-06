@@ -31,11 +31,10 @@ func testClient(t *testing.T, h http.HandlerFunc) *restClient {
 	return c
 }
 
-const prBody = `{"number":7,"changed_files":%d,"base":{"ref":"main","sha":"b1","repo":{"private":true}},"head":{"sha":"h1"}}`
+const prBody = `{"number":7,"changed_files":4,"base":{"ref":"main","sha":"b1","repo":{"private":true}},"head":{"sha":"h1"}}`
 
-// filesHandler serves PR 7 claiming `claimed` changed files and listing `listed`
-// of them, two per page.
-func filesHandler(t *testing.T, claimed, listed int) http.HandlerFunc {
+// compareHandler serves PR 7 and a comparison b1...h1 listing n files.
+func compareHandler(t *testing.T, n int) http.HandlerFunc {
 	statuses := []string{"added", "removed", "modified", "renamed", "copied", "changed"}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "token tok" {
@@ -43,27 +42,22 @@ func filesHandler(t *testing.T, claimed, listed int) http.HandlerFunc {
 		}
 		switch r.URL.Path {
 		case "/repos/acme/widgets/pulls/7":
-			fmt.Fprintf(w, prBody, claimed)
-		case "/repos/acme/widgets/pulls/7/files":
-			page := 1
-			fmt.Sscan(r.URL.Query().Get("page"), &page)
+			fmt.Fprint(w, prBody)
+		case "/repos/acme/widgets/compare/b1...h1":
 			var items []string
-			for i := (page - 1) * 2; i < page*2 && i < listed; i++ {
+			for i := 0; i < n; i++ {
 				items = append(items, fmt.Sprintf(`{"filename":"f%d","status":%q,"previous_filename":"old%d"}`, i, statuses[i%len(statuses)], i))
 			}
-			if page*2 < listed {
-				w.Header().Set("Link", fmt.Sprintf(`<https://api.github.com/repos/acme/widgets/pulls/7/files?per_page=100&page=%d>; rel="next"`, page+1))
-			}
-			fmt.Fprintf(w, "[%s]", strings.Join(items, ","))
+			fmt.Fprintf(w, `{"files":[%s]}`, strings.Join(items, ","))
 		default:
 			http.NotFound(w, r)
 		}
 	}
 }
 
-func TestPRFilesPaginatesAndMapsStatus(t *testing.T) {
-	c := testClient(t, filesHandler(t, 6, 6))
-	got, err := c.PRFiles("acme/widgets", 7)
+func TestCompareMapsStatus(t *testing.T) {
+	c := testClient(t, compareHandler(t, 6))
+	got, err := c.Compare("acme/widgets", "b1", "h1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,15 +69,66 @@ func TestPRFilesPaginatesAndMapsStatus(t *testing.T) {
 		t.Fatalf("got %v\nwant %v", got, want)
 	}
 	pr, err := c.PR("acme/widgets", 7)
-	if err != nil || pr != (PR{Number: 7, BaseRef: "main", BaseSHA: "b1", HeadSHA: "h1", Private: true}) {
+	if err != nil || pr != (PR{Number: 7, BaseRef: "main", BaseSHA: "b1", HeadSHA: "h1", Private: true, ChangedFiles: 4}) {
 		t.Fatalf("pr %+v err %v", pr, err)
 	}
 }
 
-func TestPRFilesFailsClosedWhenTruncated(t *testing.T) {
-	c := testClient(t, filesHandler(t, 3001, 5))
-	if _, err := c.PRFiles("acme/widgets", 7); err == nil || !strings.Contains(err.Error(), "partial") {
+func TestCompareFailsClosedAtAPICap(t *testing.T) {
+	c := testClient(t, compareHandler(t, 300))
+	if _, err := c.Compare("acme/widgets", "b1", "h1"); err == nil || !strings.Contains(err.Error(), "partial") {
 		t.Fatalf("want truncation error, got %v", err)
+	}
+}
+
+func TestEntryWalksTrees(t *testing.T) {
+	trees := map[string]string{
+		"root": `{"tree":[{"path":".factory","mode":"040000","type":"tree","sha":"t1"},{"path":"link","mode":"120000","type":"blob","sha":"l1"}]}`,
+		"t1":   `{"tree":[{"path":"a b.json","mode":"100755","type":"blob","sha":"o1"},{"path":"sub","mode":"160000","type":"commit","sha":"c1"}]}`,
+		"big":  `{"tree":[],"truncated":true}`,
+	}
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/repos/acme/widgets/git/commits/h1":
+			fmt.Fprint(w, `{"tree":{"sha":"root"}}`)
+		case r.URL.Path == "/repos/acme/widgets/git/commits/h2":
+			fmt.Fprint(w, `{"tree":{"sha":"big"}}`)
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/widgets/git/trees/"):
+			if b, ok := trees[strings.TrimPrefix(r.URL.Path, "/repos/acme/widgets/git/trees/")]; ok {
+				fmt.Fprint(w, b)
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	for path, want := range map[string]string{
+		".factory/a b.json": "100755 blob o1",
+		".factory/sub":      "160000 commit c1",
+		"link":              "120000 blob l1",
+		".factory":          "040000 tree t1",
+		"link/x":            "",
+		".factory/nope":     "",
+		"nope/x":            "",
+	} {
+		got, ok, err := c.Entry("acme/widgets", "h1", path)
+		if err != nil || got != want || ok != (want != "") {
+			t.Errorf("%q: got %q %v %v, want %q", path, got, ok, err, want)
+		}
+	}
+	if _, _, err := c.Entry("acme/widgets", "h2", "x"); err == nil {
+		t.Error("truncated tree: want error")
+	}
+}
+
+func TestGetAllRefusesForeignNextLink(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `<https://evil.example/orgs/acme/teams/platform/members?page=2>; rel="next"`)
+		fmt.Fprint(w, `[{"login":"alice"}]`)
+	})
+	if _, err := c.TeamMembers("acme/platform"); err == nil || !strings.Contains(err.Error(), "next-page link") {
+		t.Fatalf("want refusal, got %v", err)
 	}
 }
 

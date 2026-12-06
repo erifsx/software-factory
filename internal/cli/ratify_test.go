@@ -39,7 +39,7 @@ type keys struct{ alice, bob, mallory string }
 func genKeys(t *testing.T) keys {
 	t.Helper()
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skip("ssh-keygen not available")
+		t.Skipf("ssh-keygen not available")
 	}
 	dir := t.TempDir()
 	gen := func(name string) string {
@@ -172,7 +172,7 @@ func TestRatifyListPrintsCode(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d: %s%s", code, out, errOut)
 	}
-	for _, want := range []string{".factory/rules.json", "@alice", "@mallory", "https://github.com/acme/widgets/pull/7/files"} {
+	for _, want := range []string{".factory/rules.json", "@alice", "@mallory", "https://github.com/acme/widgets/pull/7/files", "before: 100644 blob ", "after:  100644 blob "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
@@ -403,4 +403,125 @@ func TestParseRemoteRepo(t *testing.T) {
 			t.Errorf("%q: got %q, %v; want %q", in, got, err, want)
 		}
 	}
+}
+
+func TestPayloadBindsModeAndType(t *testing.T) {
+	for name, set := range map[string]func(f *github.Fake){
+		"symlink with identical content": func(f *github.Fake) {
+			f.SetEntry(tRepo, tHead, ".factory/rules.json", "120000 blob", `{"v":1}`)
+		},
+		"mode only": func(f *github.Fake) {
+			f.SetEntry(tRepo, tHead, ".factory/rules.json", "100755 blob", `{"v":1}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakePR(t, "")
+			set(f)
+			pf, err := buildPayload(f, tRepo, tPR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fh := pf.payload.Files[0]
+			if fh.Path != ".factory/rules.json" || fh.Before == "" || fh.After == "" || fh.Before == fh.After {
+				t.Fatalf("file %+v", fh)
+			}
+		})
+	}
+}
+
+// noSuccess fails the test if any success status was set.
+func noSuccess(t *testing.T, f *github.Fake) {
+	t.Helper()
+	for _, s := range f.Statuses {
+		if s.State == "success" {
+			t.Fatalf("success status set: %+v", s)
+		}
+	}
+}
+
+func TestVerifyPRChangedDuringCheck(t *testing.T) {
+	for _, at := range []string{"Entry", "Comments"} {
+		t.Run(at, func(t *testing.T) {
+			k := genKeys(t)
+			f := newFakePR(t, signerLine(t, "alice", k.alice))
+			useFake(t, f)
+			postSigned(t, f, k.alice, "alice") // valid for head1
+			moved := false
+			f.Hook = func(method string) {
+				if method == at && !moved {
+					moved = true
+					f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: "head2"},
+						gitdiff.Change{Path: ".factory/rules.json", Status: 'M'})
+					f.SetFile(tRepo, "head2", ".factory/rules.json", `{"v":3}`)
+				}
+			}
+			code, out := runVerify(t)
+			if code != 3 || !moved {
+				t.Fatalf("exit %d moved=%v: %s", code, moved, out)
+			}
+			noSuccess(t, f)
+			if s := lastStatus(t, f); s.SHA != tHead || s.State != "failure" || s.Description != "PR changed during check; re-run" {
+				t.Fatalf("status %+v", s)
+			}
+		})
+	}
+}
+
+func TestVerifyAPIErrorsFailClosed(t *testing.T) {
+	for _, method := range []string{"Entry", "FileAt", "Compare", "Comments", "TeamMembers", "AddLabels", "SetStatus"} {
+		t.Run(method, func(t *testing.T) {
+			k := genKeys(t)
+			f := newFakePR(t, signerLine(t, "alice", k.alice))
+			// A team-owned change with alice's signature makes Evaluate ask for team members.
+			f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead},
+				gitdiff.Change{Path: ".github/workflows/ci.yml", Status: 'A'})
+			f.SetFile(tRepo, tHead, ".github/workflows/ci.yml", "on: push\n")
+			useFake(t, f)
+			if method == "TeamMembers" {
+				postSigned(t, f, k.alice, "alice")
+			}
+			f.Err[method] = errors.New("api down")
+			code, out := runVerify(t)
+			if code != 3 || !strings.Contains(out, "api down") {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			noSuccess(t, f)
+			if method != "SetStatus" {
+				if s := lastStatus(t, f); s.SHA != tHead || s.State != "failure" {
+					t.Fatalf("status %+v", s)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifyComparisonShorterThanPR(t *testing.T) {
+	f := newFakePR(t, "")
+	f.AddPR(tRepo, github.PR{Number: tPR, BaseRef: "main", BaseSHA: tBase, HeadSHA: tHead, ChangedFiles: 3},
+		gitdiff.Change{Path: "src/main.go", Status: 'M'})
+	useFake(t, f)
+	if code, out := runVerify(t); code != 3 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	noSuccess(t, f)
+}
+
+func TestVerifyBaseControlFilesMustBeRegular(t *testing.T) {
+	f := newFakePR(t, "")
+	f.SetEntry(tRepo, tBase, ".github/CODEOWNERS", "120000 blob", ratifyOwners)
+	useFake(t, f)
+	if code, _ := runVerify(t); code != 3 {
+		t.Fatalf("exit %d", code)
+	}
+	if s := lastStatus(t, f); s.State != "failure" || s.Description != "base CODEOWNERS missing or invalid" {
+		t.Fatalf("status %+v", s)
+	}
+
+	f = newFakePR(t, "")
+	f.SetEntry(tRepo, tBase, ".factory/allowed_signers", "120000 blob", "anything")
+	useFake(t, f)
+	if code, _ := runVerify(t); code != 3 {
+		t.Fatalf("allowed_signers symlink: exit %d", code)
+	}
+	noSuccess(t, f)
 }

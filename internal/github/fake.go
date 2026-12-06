@@ -1,6 +1,8 @@
 package github
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"slices"
 
@@ -17,11 +19,13 @@ type IssueCall struct {
 }
 
 // Fake is an in-memory Client for tests. Maps are keyed by Key(repo, n) for
-// PR data and by repo+"@"+ref+":"+path for file contents.
+// PR data, by repo+"@"+base+"..."+head for comparisons and by
+// repo+"@"+ref+":"+path for file contents and modes.
 type Fake struct {
 	PRs        map[string]PR
-	Files      map[string][]gitdiff.Change
+	Diffs      map[string][]gitdiff.Change
 	Contents   map[string][]byte
+	Modes      map[string]string // "<mode> <type>"; default "100644 blob"
 	PRComments map[string][]string
 	Labels     map[string][]string
 	Teams      map[string][]string
@@ -30,14 +34,17 @@ type Fake struct {
 	Posted     []string // bodies posted through Comment
 	Calls      []string // method names, in call order
 	Err        map[string]error
+	// Hook, when set, runs at the start of every method with its name.
+	Hook func(method string)
 }
 
 // NewFake returns an empty Fake.
 func NewFake() *Fake {
 	return &Fake{
 		PRs:        map[string]PR{},
-		Files:      map[string][]gitdiff.Change{},
+		Diffs:      map[string][]gitdiff.Change{},
 		Contents:   map[string][]byte{},
+		Modes:      map[string]string{},
 		PRComments: map[string][]string{},
 		Labels:     map[string][]string{},
 		Teams:      map[string][]string{},
@@ -50,19 +57,31 @@ func Key(repo string, n int) string { return fmt.Sprintf("%s#%d", repo, n) }
 
 func contentKey(repo, ref, path string) string { return repo + "@" + ref + ":" + path }
 
-// AddPR sets (or replaces) a PR and its changed files.
+func compareKey(repo, base, head string) string { return repo + "@" + base + "..." + head }
+
+// AddPR sets (or replaces) a PR and the files changed between its base and head SHAs.
 func (f *Fake) AddPR(repo string, pr PR, changes ...gitdiff.Change) {
 	f.PRs[Key(repo, pr.Number)] = pr
-	f.Files[Key(repo, pr.Number)] = changes
+	f.Diffs[compareKey(repo, pr.BaseSHA, pr.HeadSHA)] = changes
 }
 
-// SetFile sets the content of path at ref.
+// SetFile sets the content of path at ref as a regular file.
 func (f *Fake) SetFile(repo, ref, path, content string) {
+	f.SetEntry(repo, ref, path, "100644 blob", content)
+}
+
+// SetEntry sets path at ref with a mode and type such as "120000 blob" (the
+// content is then the link target) or "160000 commit" (the content is the oid).
+func (f *Fake) SetEntry(repo, ref, path, modeType, content string) {
 	f.Contents[contentKey(repo, ref, path)] = []byte(content)
+	f.Modes[contentKey(repo, ref, path)] = modeType
 }
 
 func (f *Fake) call(name string) error {
 	f.Calls = append(f.Calls, name)
+	if f.Hook != nil {
+		f.Hook(name)
+	}
 	return f.Err[name]
 }
 
@@ -77,14 +96,35 @@ func (f *Fake) PR(repo string, n int) (PR, error) {
 	return pr, nil
 }
 
-func (f *Fake) PRFiles(repo string, n int) ([]gitdiff.Change, error) {
-	if err := f.call("PRFiles"); err != nil {
+func (f *Fake) Compare(repo, base, head string) ([]gitdiff.Change, error) {
+	if err := f.call("Compare"); err != nil {
 		return nil, err
 	}
-	if _, ok := f.PRs[Key(repo, n)]; !ok {
-		return nil, fmt.Errorf("PR %s not found", Key(repo, n))
+	d, ok := f.Diffs[compareKey(repo, base, head)]
+	if !ok {
+		return nil, fmt.Errorf("no comparison %s", compareKey(repo, base, head))
 	}
-	return slices.Clone(f.Files[Key(repo, n)]), nil
+	return slices.Clone(d), nil
+}
+
+func (f *Fake) Entry(repo, ref, path string) (string, bool, error) {
+	if err := f.call("Entry"); err != nil {
+		return "", false, err
+	}
+	k := contentKey(repo, ref, path)
+	b, ok := f.Contents[k]
+	if !ok {
+		return "", false, nil
+	}
+	mt := f.Modes[k]
+	if mt == "" {
+		mt = "100644 blob"
+	}
+	if mt == "160000 commit" {
+		return mt + " " + string(b), true, nil
+	}
+	sum := sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(b), b)))
+	return mt + " " + hex.EncodeToString(sum[:]), true, nil
 }
 
 func (f *Fake) FileAt(repo, ref, path string) ([]byte, bool, error) {
