@@ -16,7 +16,8 @@ A factory-in-a-box for building software with AI coding agents.
 | `factory frame verify --pr <n>` | Runs in CI. It verifies signatures against the base branch's `allowed_signers` and sets the `factory/frame` check run. When a frame change is unsigned it also posts one status comment on the PR that lists the unsigned paths, their owners, the current code and the `factory frame ratify` commands. Later runs edit that same comment (ratified, or no frame changes); PRs that never touch the frame get no comment. |
 | `factory frame audit` | Runs after a merge. It opens an issue if an unsigned frame change ever lands, including through direct pushes and force-pushes. |
 | `factory keys add` | Enrolls a signing key from any of the same signers (`op:` reads the item's public key with `op read`). |
-| `factory doctor` | Checks your tools, signers, config and whether GitHub can actually block merges on this repo. |
+| `factory doctor` | Checks your tools, signers, config, agent adapters and credentials, and whether GitHub can actually block merges on this repo. |
+| `factory task <issue>` | Runs one issue through a coding agent (`--agent claude\|codex\|opencode\|bob`) in a Docker sandbox and opens a draft PR. The issue author must have write access and the issue needs a `## Acceptance criteria` checklist. `--sandbox host` is an explicit opt-in with no filesystem isolation. Agents never get GitHub credentials; the host pushes and opens the PR. Exit 0 PR created, 2 blocked, 3 refused or error. |
 
 Signing for a frame change should prove a person is present. The `1password` SSH-agent signer may reuse a cached approval, so an agent session on the same machine could sign without a prompt. Prefer `op`: it signs out of the 1Password CLI, reads the private key into memory only, loads it into a private, short-lived `ssh-agent`, signs and signs out again, so 1Password asks on every signature.
 
@@ -29,6 +30,18 @@ signing:
 ```
 
 `--signer op:op://<vault>/<item>` wins; a bare `--signer op` uses `$FACTORY_OP_KEY_REF`, then `signing.op_key_ref`. No vault is assumed. Without `--signer`, commands use `signing.signer`. `factory doctor` shows which signer and key reference apply.
+
+Agent credentials are per person too, in the same file. Every value must be an `op://<vault>/<item>/<field>` reference; plain values are a load error:
+
+```yaml
+agents:
+  claude:   { env: { CLAUDE_CODE_OAUTH_TOKEN: op://<vault>/<item>/<field> } }
+  codex:    { env: { OPENAI_API_KEY: op://<vault>/<item>/<field> } }
+  opencode: { env: { ANTHROPIC_API_KEY: op://<vault>/<item>/<field> }, model: provider/model }
+  bob:      { env: { BOBSHELL_API_KEY: op://<vault>/<item>/<field> } }
+```
+
+Run `factory doctor --build-images` once to build the agent image. Run logs and worktrees live under `$XDG_STATE_HOME/factory` (default `~/.local/state/factory`).
 
 Supports github.com, GitHub Enterprise Cloud (`*.ghe.com`) and GitHub Enterprise Server.
 

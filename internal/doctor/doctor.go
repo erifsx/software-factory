@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/erifsx/software-factory/internal/agent"
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/frame"
 	"github.com/erifsx/software-factory/internal/ghhost"
@@ -137,7 +138,10 @@ func Run(env Env, cfg *config.Config) []Result {
 		agents = cfg.Agents.Enabled
 	}
 	for _, a := range agents {
-		tool(a, Warn, agentHints[a])
+		if tool(a, Warn, agentHints[a]) {
+			rs = append(rs, adapterCheck(env, a))
+		}
+		rs = append(rs, credentialsCheck(env, a))
 	}
 
 	signers, haveSigners := countSigners(env)
@@ -167,6 +171,51 @@ func Run(env Env, cfg *config.Config) []Result {
 	rs = append(rs, hostCheck(env))
 	rs = append(rs, enforcement(env))
 	return rs
+}
+
+// adapterCheck reports the flag set the agent adapter uses. For bob it asks
+// `bob --help` which form the installed CLI has.
+func adapterCheck(env Env, name string) Result {
+	rname := "adapter " + name
+	var ag agent.Agent
+	var err error
+	if name == "bob" {
+		help, _ := env.Run("bob", "--help")
+		ag = agent.DetectBob(help)
+	} else if ag, err = agent.Get(name); err != nil {
+		return Result{rname, Warn, err.Error(), ""}
+	}
+	const marker = "\x00prompt\x00"
+	argv := ag.Command(agent.Request{Prompt: marker, Sandbox: agent.SandboxContainer, MaxTurns: 1, MaxCostUSD: 1, Model: "m"})
+	var parts []string
+	for _, a := range argv {
+		if a != marker {
+			parts = append(parts, a)
+		}
+	}
+	detail := strings.Join(parts, " ") + " <prompt>"
+	if b, ok := ag.(agent.Bob); ok {
+		form := "bob run (v2)"
+		if b.V1 {
+			form = "bob -p (v1)"
+		}
+		detail = form + ": " + detail
+	}
+	return Result{rname, OK, detail, ""}
+}
+
+// credentialsCheck warns when the user config has no env for an agent, since
+// the agent then cannot authenticate inside the sandbox.
+func credentialsCheck(env Env, name string) Result {
+	rname := "agent credentials " + name
+	if env.UserErr != nil {
+		return Result{rname, Warn, "user config unreadable: " + env.UserErr.Error(), "fix ~/.config/factory/factory.yaml"}
+	}
+	if env.User != nil && len(env.User.Agents[name].Env) > 0 {
+		return Result{rname, OK, "agents." + name + ".env set (op:// references)", ""}
+	}
+	return Result{rname, Warn, "no agents." + name + ".env in the user config",
+		"set agents." + name + ".env in ~/.config/factory/factory.yaml to op://<vault>/<item>/<field> references"}
 }
 
 // signingCheck reports the user config's default signer and where a bare

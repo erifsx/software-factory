@@ -62,7 +62,15 @@ func healthy(t *testing.T) (Env, *config.Config) {
 		GH:     gh,
 		Host:   ghhost.ForHost("github.com"),
 		Root:   root,
-		User:   &userconfig.Config{Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"}},
+		User: &userconfig.Config{
+			Signing: userconfig.Signing{Signer: "op", OPKeyRef: "op://Work/abc"},
+			Agents: map[string]userconfig.AgentConfig{
+				"claude":   {Env: map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "op://V/i/f"}},
+				"codex":    {Env: map[string]string{"OPENAI_API_KEY": "op://V/i/f"}},
+				"opencode": {Env: map[string]string{"ANTHROPIC_API_KEY": "op://V/i/f"}},
+				"bob":      {Env: map[string]string{"BOBSHELL_API_KEY": "op://V/i/f"}},
+			},
+		},
 		Getenv: func(string) string { return "" },
 	}, config.Default()
 }
@@ -395,6 +403,54 @@ func TestDockerImageCheck(t *testing.T) {
 	}
 	r := find(t, Run(env, cfg), "docker image")
 	if r.Status != Warn || r.Fix != "factory doctor --build-images" {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAdapterLines(t *testing.T) {
+	env, cfg := healthy(t)
+	env.Run = func(name string, args ...string) (string, error) {
+		if name == "bob" {
+			return "Commands:\n  bob run <prompt>   run headless\n", nil
+		}
+		return "ok", nil
+	}
+	rs := Run(env, cfg)
+	if r := find(t, rs, "adapter claude"); r.Status != OK || !strings.Contains(r.Detail, "--output-format") {
+		t.Fatalf("%+v", r)
+	}
+	if r := find(t, rs, "adapter bob"); r.Status != OK || !strings.Contains(r.Detail, "bob run") {
+		t.Fatalf("%+v", r)
+	}
+	env.Run = func(name string, args ...string) (string, error) { return "no subcommands", nil }
+	if r := find(t, Run(env, cfg), "adapter bob"); !strings.Contains(r.Detail, "bob -p") {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestAdapterMissingCLISkipped(t *testing.T) {
+	env, cfg := healthy(t)
+	env.LookPath = func(n string) (string, error) {
+		if n == "codex" {
+			return "", errors.New("nf")
+		}
+		return "/bin/" + n, nil
+	}
+	for _, r := range Run(env, cfg) {
+		if r.Name == "adapter codex" {
+			t.Fatalf("unexpected %+v", r)
+		}
+	}
+}
+
+func TestAgentCredentialsWarn(t *testing.T) {
+	env, cfg := healthy(t)
+	delete(env.User.Agents, "codex")
+	r := find(t, Run(env, cfg), "agent credentials codex")
+	if r.Status != Warn || !strings.Contains(r.Fix, "agents.codex.env") {
+		t.Fatalf("%+v", r)
+	}
+	if r := find(t, Run(env, cfg), "agent credentials claude"); r.Status != OK {
 		t.Fatalf("%+v", r)
 	}
 }
