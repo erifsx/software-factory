@@ -1,0 +1,270 @@
+// Package doctor checks that the local machine and repo are ready for the
+// factory and says how to fix each problem. It never installs anything.
+package doctor
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"software-factory/internal/config"
+	"software-factory/internal/frame"
+	"software-factory/internal/github"
+	"software-factory/internal/ratify"
+)
+
+// Status is the outcome of one check.
+type Status int
+
+const (
+	OK Status = iota
+	Warn
+	Fail
+)
+
+// Result is one check's outcome. Fix is shown for Warn and Fail.
+type Result struct {
+	Name   string
+	Status Status
+	Detail string
+	Fix    string
+}
+
+// Env is everything doctor touches outside the repo files, so tests can fake it.
+type Env struct {
+	LookPath func(string) (string, error)
+	// Run executes a command and returns its combined stdout and stderr.
+	Run  func(name string, args ...string) (string, error)
+	Stat func(string) (os.FileInfo, error)
+	// Repo is "owner/name" ("" if unknown); Branch is its base branch ("" means
+	// ask GH for the default branch). GH is nil when no client could be made.
+	Repo, Branch string
+	GH           github.Client
+	// Root is the repo top-level ("" when not in a git repo). ConfigErr is the
+	// error from loading .factory/config.yaml, if any.
+	Root      string
+	ConfigErr error
+}
+
+const notInRepoFix = "run inside a factory-enabled git repo"
+
+var agentHints = map[string]string{
+	"claude":   "npm install -g @anthropic-ai/claude-code",
+	"codex":    "npm install -g @openai/codex",
+	"bob":      "see https://bob.ibm.com/docs/shell/getting-started/install-and-setup",
+	"opencode": "brew install sst/tap/opencode",
+}
+
+var sshVersionRE = regexp.MustCompile(`OpenSSH_(\d+)\.(\d+)`)
+
+// Failed reports whether any result is a Fail.
+func Failed(rs []Result) bool {
+	return slices.ContainsFunc(rs, func(r Result) bool { return r.Status == Fail })
+}
+
+// Print writes one line per result, plus an indented fix line for Warn/Fail.
+func Print(w io.Writer, rs []Result) {
+	for _, r := range rs {
+		mark := map[Status]string{OK: "✓", Warn: "!", Fail: "✗"}[r.Status]
+		fmt.Fprintf(w, "%s %s — %s\n", mark, r.Name, r.Detail)
+		if r.Status != OK && r.Fix != "" {
+			fmt.Fprintf(w, "  fix: %s\n", r.Fix)
+		}
+	}
+}
+
+// Run executes every check in order. cfg may be nil when the config failed to
+// load (then all four agents are checked).
+func Run(env Env, cfg *config.Config) []Result {
+	var rs []Result
+	add := func(name string, s Status, detail, fix string) {
+		rs = append(rs, Result{name, s, detail, fix})
+	}
+	tool := func(name string, missing Status, fix string) bool {
+		if _, err := env.LookPath(name); err != nil {
+			add(name, missing, "not found on PATH", fix)
+			return false
+		}
+		add(name, OK, "found", "")
+		return true
+	}
+
+	tool("git", Fail, "brew install git")
+	tool("gh", Fail, "brew install gh")
+	if tool("op", Fail, "brew install 1password-cli") {
+		if _, err := env.Run("op", "whoami"); err != nil {
+			add("op signed in", Warn, "not signed in", "op signin")
+		} else {
+			add("op signed in", OK, "signed in", "")
+		}
+	}
+
+	if _, err := env.LookPath("docker"); err != nil {
+		add("docker", Fail, "not found on PATH", "install Rancher Desktop and start it")
+	} else if _, err := env.Run("docker", "info"); err != nil {
+		add("docker", Fail, "daemon not reachable", "start Rancher Desktop")
+	} else {
+		add("docker", OK, "daemon reachable", "")
+	}
+
+	rs = append(rs, sshCheck(env))
+
+	agents := slices.Clone(config.KnownAgents)
+	if cfg != nil {
+		agents = cfg.Agents.Enabled
+	}
+	for _, a := range agents {
+		tool(a, Warn, agentHints[a])
+	}
+
+	signers, haveSigners := countSigners(env)
+
+	if sock := ratify.OnePasswordSocket(); sock != "" && exists(env, sock) {
+		add("1password agent", OK, "socket found; make sure 1Password requires approval on every use", "")
+	} else {
+		add("1password agent", Warn, "socket not found",
+			"1Password → Settings → Developer → Use the SSH agent; set 'Ask approval for each new application' to every use")
+	}
+	if sock := ratify.SecretiveSocket(); sock != "" && exists(env, sock) {
+		add("secretive agent", OK, "socket found", "")
+	} else if haveSigners && signers >= 1 {
+		add("secretive agent", OK, "not used", "")
+	} else {
+		add("secretive agent", Warn, "socket not found", "brew install secretive")
+	}
+
+	rs = append(rs, configChecks(env, cfg)...)
+	rs = append(rs, signersCheck(env, signers, haveSigners))
+	rs = append(rs, enforcement(env))
+	return rs
+}
+
+func exists(env Env, path string) bool {
+	_, err := env.Stat(path)
+	return err == nil
+}
+
+func sshCheck(env Env) Result {
+	const name = "openssh"
+	out, _ := env.Run("ssh", "-V")
+	m := sshVersionRE.FindStringSubmatch(out)
+	if m == nil {
+		return Result{name, Warn, "could not read the OpenSSH version from `ssh -V`", "install OpenSSH 8.2 or newer (brew install openssh)"}
+	}
+	maj, _ := strconv.Atoi(m[1])
+	min, _ := strconv.Atoi(m[2])
+	v := m[1] + "." + m[2]
+	if maj < 8 || (maj == 8 && min < 2) {
+		return Result{name, Fail, "OpenSSH " + v + " lacks ssh-keygen -Y; need 8.2 or newer", "brew install openssh"}
+	}
+	return Result{name, OK, "OpenSSH " + v, ""}
+}
+
+func configChecks(env Env, cfg *config.Config) []Result {
+	if env.Root == "" {
+		return []Result{
+			{"config", Fail, "not in a git repo", notInRepoFix},
+			{"frame", Fail, "not in a git repo", notInRepoFix},
+		}
+	}
+	var rs []Result
+	switch err := env.ConfigErr; {
+	case err != nil:
+		rs = append(rs, Result{"config", Fail, err.Error(), `fix .factory/config.yaml, or run "factory init"`})
+	case cfg == nil:
+		rs = append(rs, Result{"config", Fail, "no configuration loaded", `run "factory init"`})
+	default:
+		if err := cfg.Validate(); err != nil {
+			rs = append(rs, Result{"config", Fail, err.Error(), "fix .factory/config.yaml"})
+		} else {
+			rs = append(rs, Result{"config", OK, ".factory/config.yaml is valid", ""})
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(env.Root, ".github", "CODEOWNERS"))
+	if err != nil {
+		return append(rs, Result{"frame", Fail, "cannot read .github/CODEOWNERS: " + err.Error(), `run "factory init"`})
+	}
+	f, err := frame.ParseFrame(data)
+	if err != nil {
+		return append(rs, Result{"frame", Fail, err.Error(), `run "factory init"`})
+	}
+	if miss := f.MissingRequired(); len(miss) > 0 {
+		return append(rs, Result{"frame", Fail, "missing required frame entries: " + strings.Join(miss, ", "), `run "factory init" to merge the frame block`})
+	}
+	return append(rs, Result{"frame", OK, "CODEOWNERS frame has every required entry", ""})
+}
+
+// countSigners counts the keys in .factory/allowed_signers; ok is false when
+// the file cannot be read.
+func countSigners(env Env) (n int, ok bool) {
+	if env.Root == "" {
+		return 0, false
+	}
+	fh, err := os.Open(filepath.Join(env.Root, ".factory", "allowed_signers"))
+	if err != nil {
+		return 0, false
+	}
+	defer fh.Close()
+	sc := bufio.NewScanner(fh)
+	for sc.Scan() {
+		if l := strings.TrimSpace(sc.Text()); l != "" && !strings.HasPrefix(l, "#") {
+			n++
+		}
+	}
+	return n, true
+}
+
+func signersCheck(env Env, n int, ok bool) Result {
+	const name = "allowed_signers"
+	switch {
+	case env.Root == "":
+		return Result{name, Fail, "not in a git repo", notInRepoFix}
+	case !ok || n == 0:
+		return Result{name, Fail, "no signer keys in .factory/allowed_signers", "run factory init --bootstrap"}
+	case n == 1:
+		return Result{name, Warn, "only 1 signer key; enroll both 1Password and Mac keys", "factory keys add (enroll both 1Password and Mac keys)"}
+	}
+	return Result{name, OK, fmt.Sprintf("%d signer keys", n), ""}
+}
+
+func enforcement(env Env) Result {
+	const name = "enforcement"
+	skipped := Result{name, Warn, "skipped: no GitHub access", ""}
+	if env.GH == nil || env.Repo == "" {
+		return skipped
+	}
+	couldNot := func(err error) Result {
+		return Result{name, Warn, "could not determine enforcement mode: " + err.Error(), ""}
+	}
+	private, err := env.GH.RepoPrivate(env.Repo)
+	if err != nil {
+		return couldNot(err)
+	}
+	if !private {
+		return Result{name, OK, "enforced", ""}
+	}
+	branch := env.Branch
+	if branch == "" {
+		if branch, err = env.GH.DefaultBranch(env.Repo); err != nil {
+			return couldNot(err)
+		}
+	}
+	const advisory = "advisory mode: required checks can't block merges here; you are the enforcer"
+	protected, err := env.GH.BranchProtected(env.Repo, branch)
+	switch {
+	case errors.Is(err, github.ErrProtectionUnknown):
+		return Result{name, Warn, advisory + " (protection not readable or not available on this plan)", ""}
+	case err != nil:
+		return couldNot(err)
+	case !protected:
+		return Result{name, Warn, advisory, ""}
+	}
+	return Result{name, OK, "enforced", ""}
+}

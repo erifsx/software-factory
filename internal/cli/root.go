@@ -21,5 +21,6 @@ func NewRoot(out io.Writer) *cobra.Command {
 	root.AddCommand(newFrameCmd())
 	root.AddCommand(newKeysCmd())
 	root.AddCommand(newInitCmd())
+	root.AddCommand(newDoctorCmd())
 	return root
 }

@@ -2,6 +2,7 @@ package github
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -278,6 +279,7 @@ func TestBranchProtected(t *testing.T) {
 		rules, classic string
 		status         int
 		want, wantErr  bool
+		unknown        bool
 	}{
 		"ruleset":        {rules: `[{"type":"pull_request"},{"type":"required_status_checks"}]`, status: 404, want: true},
 		"ruleset no rsc": {rules: `[{"type":"pull_request"}]`, status: 404},
@@ -286,14 +288,40 @@ func TestBranchProtected(t *testing.T) {
 		"classic null":   {classic: `{"required_status_checks":null}`, status: 200},
 		"both 404":       {status: 404},
 		"classic 500":    {status: 500, wantErr: true},
-		"classic 403":    {status: 403, wantErr: true},
+		"classic 403":    {status: 403, wantErr: true, unknown: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := protectionServer(t, tc.rules, tc.classic, tc.status).BranchProtected("acme/widgets", "main")
 			if (err != nil) != tc.wantErr || got != tc.want {
 				t.Fatalf("got %v, %v", got, err)
 			}
+			if errors.Is(err, ErrProtectionUnknown) != tc.unknown {
+				t.Fatalf("ErrProtectionUnknown = %v, want %v (%v)", !tc.unknown, tc.unknown, err)
+			}
 		})
+	}
+}
+
+func TestBranchProtectedRulesForbidden(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		fmt.Fprint(w, `{"message":"x"}`)
+	})
+	if _, err := c.BranchProtected("acme/widgets", "main"); !errors.Is(err, ErrProtectionUnknown) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRepoPrivate(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"private":true}`)
+	})
+	if p, err := c.RepoPrivate("acme/widgets"); err != nil || !p {
+		t.Fatalf("got %v, %v", p, err)
 	}
 }
 

@@ -19,6 +19,10 @@ import (
 	"software-factory/internal/gitdiff"
 )
 
+// ErrProtectionUnknown means branch protection could not be read (HTTP 403:
+// no permission, or not available on this plan).
+var ErrProtectionUnknown = errors.New("branch protection unknown")
+
 // PR is the subset of a pull request the factory needs. ChangedFiles is
 // GitHub's count of files changed by the PR.
 type PR struct {
@@ -47,7 +51,10 @@ type Client interface {
 	DefaultBranch(repo string) (string, error)
 	// BranchProtected reports whether branch requires status checks, through
 	// a ruleset or classic branch protection. A 404 means not protected.
+	// A 403 from either endpoint returns an error wrapping ErrProtectionUnknown.
 	BranchProtected(repo, branch string) (bool, error)
+	// RepoPrivate reports whether the repository is private.
+	RepoPrivate(repo string) (bool, error)
 	// Entry returns the git identity "<mode> <type> <oid>" of path at the
 	// commit ref; ok is false if no such entry exists.
 	Entry(repo, ref, path string) (id string, ok bool, err error)
@@ -536,6 +543,9 @@ func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
 	rules, err := getAll[struct {
 		Type string `json:"type"`
 	}](c.api, rp+"/rules/branches/"+b+"?per_page=100")
+	if isStatus(err, http.StatusForbidden) {
+		return false, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
+	}
 	if err != nil && !isStatus(err, http.StatusNotFound) {
 		return false, err
 	}
@@ -551,10 +561,27 @@ func (c *restClient) BranchProtected(repo, branch string) (bool, error) {
 	if isStatus(err, http.StatusNotFound) {
 		return false, nil
 	}
+	if isStatus(err, http.StatusForbidden) {
+		return false, fmt.Errorf("%w: %v", ErrProtectionUnknown, err)
+	}
 	if err != nil {
 		return false, err
 	}
 	return prot.RequiredStatusChecks != nil && string(*prot.RequiredStatusChecks) != "null", nil
+}
+
+func (c *restClient) RepoPrivate(repo string) (bool, error) {
+	rp, err := repoPath(repo)
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Private bool `json:"private"`
+	}
+	if err := c.api.Get(rp, &r); err != nil {
+		return false, err
+	}
+	return r.Private, nil
 }
 
 func (c *restClient) DefaultBranch(repo string) (string, error) {

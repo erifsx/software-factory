@@ -1,0 +1,70 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+
+	"github.com/spf13/cobra"
+
+	"software-factory/internal/config"
+	"software-factory/internal/doctor"
+)
+
+func newDoctorCmd() *cobra.Command {
+	var repoFlag, repoDir string
+	c := &cobra.Command{
+		Use:   "doctor [--repo owner/name] [--repo-dir dir]",
+		Short: "Check this machine and repo are ready, and print the fix for each problem",
+		Long: "Check tools, 1Password, signers, config, frame and enforcement mode.\n" +
+			"It prints the exact fix for each problem and never installs anything.\n" +
+			"Exit code 1 if any check fails, otherwise 0.",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return usageErr(cmd, fmt.Errorf("unexpected arguments: %v", args))
+			}
+			return nil
+		},
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			dir := repoDir
+			if dir == "" {
+				dir = "."
+			}
+			env := doctor.Env{
+				LookPath: exec.LookPath,
+				Run: func(name string, args ...string) (string, error) {
+					out, err := exec.Command(name, args...).CombinedOutput()
+					return string(out), err
+				},
+				Stat: os.Stat,
+			}
+			if root, err := git(dir, "rev-parse", "--show-toplevel"); err == nil {
+				env.Root = root
+			}
+			var cfg *config.Config
+			if env.Root == "" {
+				env.ConfigErr = errors.New("not in a git repo")
+			} else if cfg, env.ConfigErr = config.Load(env.Root); env.ConfigErr != nil {
+				cfg = nil
+			}
+			if repo, err := resolveRepo(repoFlag); err == nil {
+				env.Repo = repo
+				if gh, err := newGitHubClient(); err == nil {
+					env.GH = gh
+				}
+			}
+			rs := doctor.Run(env, cfg)
+			doctor.Print(cmd.OutOrStdout(), rs)
+			if doctor.Failed(rs) {
+				return &ExitError{Code: 1, Msg: "some checks failed"}
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&repoFlag, "repo", "", "repository owner/name (default: origin remote)")
+	c.Flags().StringVar(&repoDir, "repo-dir", "", "repository directory (default: current directory)")
+	return c
+}

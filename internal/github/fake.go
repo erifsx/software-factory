@@ -22,22 +22,23 @@ type IssueCall struct {
 // PR data, by repo+"@"+base+"..."+head for comparisons and by
 // repo+"@"+ref+":"+path for file contents and modes.
 type Fake struct {
-	PRs        map[string]PR
-	Diffs      map[string][]gitdiff.Change
-	Contents   map[string][]byte
-	Modes      map[string]string // "<mode> <type>"; default "100644 blob"
-	PRComments map[string][]string
-	Labels     map[string][]string
-	Teams      map[string][]string
-	Commits    map[string][]string // compare key -> commit SHAs
-	CommitPRs  map[string][]PR     // repo@sha -> merged PRs containing it
-	DefaultBr  map[string]string   // repo -> default branch; "main" if unset
-	Protected  map[string]bool     // repo@branch -> requires status checks
-	CheckRuns  []CheckRunCall
-	Issues     []IssueCall
-	Posted     []string // bodies posted through Comment
-	Calls      []string // method names, in call order
-	Err        map[string]error
+	PRs          map[string]PR
+	Diffs        map[string][]gitdiff.Change
+	Contents     map[string][]byte
+	Modes        map[string]string // "<mode> <type>"; default "100644 blob"
+	PRComments   map[string][]string
+	Labels       map[string][]string
+	Teams        map[string][]string
+	Commits      map[string][]string // compare key -> commit SHAs
+	CommitPRs    map[string][]PR     // repo@sha -> merged PRs containing it
+	DefaultBr    map[string]string   // repo -> default branch; "main" if unset
+	Protected    map[string]bool     // repo@branch -> requires status checks
+	PrivateRepos map[string]bool     // repo -> private
+	CheckRuns    []CheckRunCall
+	Issues       []IssueCall
+	Posted       []string // bodies posted through Comment
+	Calls        []string // method names, in call order
+	Err          map[string]error
 	// Hook, when set, runs at the start of every method with its name.
 	Hook func(method string)
 }
@@ -45,18 +46,19 @@ type Fake struct {
 // NewFake returns an empty Fake.
 func NewFake() *Fake {
 	return &Fake{
-		PRs:        map[string]PR{},
-		Diffs:      map[string][]gitdiff.Change{},
-		Contents:   map[string][]byte{},
-		Modes:      map[string]string{},
-		PRComments: map[string][]string{},
-		Labels:     map[string][]string{},
-		Teams:      map[string][]string{},
-		Commits:    map[string][]string{},
-		CommitPRs:  map[string][]PR{},
-		Protected:  map[string]bool{},
-		DefaultBr:  map[string]string{},
-		Err:        map[string]error{},
+		PRs:          map[string]PR{},
+		Diffs:        map[string][]gitdiff.Change{},
+		Contents:     map[string][]byte{},
+		Modes:        map[string]string{},
+		PRComments:   map[string][]string{},
+		Labels:       map[string][]string{},
+		Teams:        map[string][]string{},
+		Commits:      map[string][]string{},
+		CommitPRs:    map[string][]PR{},
+		Protected:    map[string]bool{},
+		PrivateRepos: map[string]bool{},
+		DefaultBr:    map[string]string{},
+		Err:          map[string]error{},
 	}
 }
 
@@ -238,6 +240,13 @@ func (f *Fake) BranchProtected(repo, branch string) (bool, error) {
 		return false, err
 	}
 	return f.Protected[repo+"@"+branch], nil
+}
+
+func (f *Fake) RepoPrivate(repo string) (bool, error) {
+	if err := f.call("RepoPrivate"); err != nil {
+		return false, err
+	}
+	return f.PrivateRepos[repo], nil
 }
 
 func (f *Fake) DefaultBranch(repo string) (string, error) {
