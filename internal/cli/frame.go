@@ -223,17 +223,7 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	if len(changes) < pr.ChangedFiles {
 		return pf, fmt.Errorf("PR changes %d files but the comparison listed only %d; refusing to evaluate a partial diff", pr.ChangedFiles, len(changes))
 	}
-	seen := map[string]bool{}
-	var paths []string
-	for _, ch := range changes {
-		for _, p := range gitdiff.Touched(ch) {
-			if !seen[p] {
-				seen[p] = true
-				paths = append(paths, p)
-			}
-		}
-	}
-	sort.Strings(paths)
+	paths := touchedPaths(changes)
 	var head *frame.Frame
 	if b, ok, err := c.FileAt(repo, pr.HeadSHA, codeownersPath); err != nil {
 		return pf, err
@@ -266,6 +256,23 @@ func buildPayload(c github.Client, repo string, n int) (prFrame, error) {
 	}
 	pf.base, pf.payload = base, payload
 	return pf, nil
+}
+
+// touchedPaths lists every path (including rename sources) the changes touch,
+// sorted and deduplicated.
+func touchedPaths(changes []gitdiff.Change) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, ch := range changes {
+		for _, p := range gitdiff.Touched(ch) {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 var repoRE = regexp.MustCompile(`^[a-z0-9-]+/[a-z0-9._-]+$`)

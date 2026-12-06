@@ -21,6 +21,7 @@ func auditFake(t *testing.T, paths ...string) *github.Fake {
 	t.Helper()
 	f := newFakePR(t, "")
 	f.SetFile(tRepo, aBefore, ".github/CODEOWNERS", ratifyOwners)
+	f.SetFile(tRepo, aBefore, ".factory/allowed_signers", "") // bootstrapped
 	var changes []gitdiff.Change
 	for _, p := range paths {
 		changes = append(changes, gitdiff.Change{Path: p, Status: 'M'})
@@ -209,15 +210,51 @@ func TestAuditRenameSourceCounts(t *testing.T) {
 	}
 }
 
-func TestAuditInternalErrorExits3WithoutIssue(t *testing.T) {
-	for _, method := range []string{"PRsForCommit", "CompareCommits", "OpenIssue", "DefaultBranch"} {
+// A run-level error opens one best-effort "could not run" issue, then exits 3.
+func TestAuditInternalErrorOpensIssueAndExits3(t *testing.T) {
+	for _, method := range []string{"PRsForCommit", "CompareCommits", "Compare", "Entry", "DefaultBranch"} {
 		f := auditFake(t, ".factory/rules.json")
 		f.AddCommitPRs(tRepo, aCommit, mergedPR())
-		f.Err[method] = errors.New("boom")
+		f.Err[method] = errors.New("boom\nforged line")
 		code, out := auditRun(t, f)
-		if code != 3 || len(f.Issues) != 0 || !strings.Contains(out, "boom") {
-			t.Errorf("%s: exit %d issues %+v: %s", method, code, f.Issues, out)
+		if code != 3 || !strings.Contains(out, "boom") {
+			t.Errorf("%s: exit %d: %s", method, code, out)
+			continue
 		}
+		is := oneIssue(t, f)
+		if is.Title != "Frame audit could not run: a1a1a1a" {
+			t.Errorf("%s: title %q", method, is.Title)
+		}
+		for _, want := range []string{`"boom\nforged line"`, "https://github.com/acme/widgets/commit/" + aAfter} {
+			if !strings.Contains(is.Body, want) {
+				t.Errorf("%s: body lacks %q:\n%s", method, want, is.Body)
+			}
+		}
+		if strings.Contains(is.Body, "\nforged line") {
+			t.Errorf("%s: raw error text in body:\n%s", method, is.Body)
+		}
+	}
+}
+
+// When OpenIssue itself fails, the audit just exits 3.
+func TestAuditOpenIssueErrorExits3(t *testing.T) {
+	f := auditFake(t, ".factory/rules.json")
+	f.AddCommitPRs(tRepo, aCommit, mergedPR())
+	f.Err["OpenIssue"] = errors.New("boom")
+	code, out := auditRun(t, f)
+	if code != 3 || len(f.Issues) != 0 || !strings.Contains(out, "boom") {
+		t.Fatalf("exit %d issues %+v: %s", code, f.Issues, out)
+	}
+}
+
+// The bootstrap push introduces allowed_signers: there is no frame at
+// --before to audit against.
+func TestAuditBootstrapPushSkips(t *testing.T) {
+	f := auditFake(t, ".github/CODEOWNERS", ".factory/allowed_signers", "Makefile")
+	delete(f.Contents, tRepo+"@"+aBefore+":.factory/allowed_signers")
+	code, out := auditRun(t, f)
+	if code != 0 || len(f.Issues) != 0 || !strings.Contains(out, "frame not bootstrapped at "+aBefore+"; skipping audit") {
+		t.Fatalf("exit %d issues %+v: %s", code, f.Issues, out)
 	}
 }
 

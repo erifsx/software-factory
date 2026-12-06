@@ -11,7 +11,6 @@ import (
 
 	"github.com/erifsx/software-factory/internal/frame"
 	"github.com/erifsx/software-factory/internal/ghhost"
-	"github.com/erifsx/software-factory/internal/gitdiff"
 	"github.com/erifsx/software-factory/internal/github"
 	"github.com/erifsx/software-factory/internal/ratify"
 )
@@ -28,22 +27,6 @@ const (
 var fallbackFramePrefixes = []string{".github/", ".factory/", ".claude/"}
 
 func isZeroSHA(s string) bool { return s != "" && strings.Trim(s, "0") == "" }
-
-// touchedPaths lists every path (including rename sources) changed in the range.
-func touchedPaths(changes []gitdiff.Change) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, ch := range changes {
-		for _, p := range gitdiff.Touched(ch) {
-			if !seen[p] {
-				seen[p] = true
-				out = append(out, p)
-			}
-		}
-	}
-	sort.Strings(out)
-	return out
-}
 
 // framePathsAt returns the touched paths that are frame according to the
 // CODEOWNERS at ref. When it is missing or invalid there, every touched path
@@ -162,12 +145,12 @@ func newFrameAuditCmd() *cobra.Command {
 			}
 			if branch == "" {
 				if branch, err = client.DefaultBranch(repo); err != nil {
-					return fail(cmd, err)
+					return auditFailed(cmd, client, tg.host, repo, after, err)
 				}
 			}
 			n, err := runAudit(cmd, client, tg.host, repo, branch, before, after)
 			if err != nil {
-				return fail(cmd, err)
+				return auditFailed(cmd, client, tg.host, repo, after, err)
 			}
 			if n > 0 {
 				fmt.Fprintf(cmd.OutOrStdout(), "opened %d audit issue(s)\n", n)
@@ -183,8 +166,30 @@ func newFrameAuditCmd() *cobra.Command {
 	return c
 }
 
+// auditFailed reports a run-level error: it opens a best-effort
+// factory:frame-audit issue saying the audit could not run, then exits 3
+// whether or not the issue could be opened.
+func auditFailed(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, after string, err error) error {
+	title := "Frame audit could not run: " + shortSHA(after)
+	body := "The post-merge frame audit could not run, so frame changes in this push are unchecked.\n\n" +
+		"Error: " + display(err.Error()) + "\n\n" +
+		"Commit: " + host.WebURL("%s/commit/%s", repo, after) + "\n\n" +
+		"Re-run the frame-audit workflow once the cause is fixed.\n"
+	if ierr := c.OpenIssue(repo, title, body, auditLabel); ierr != nil {
+		err = fmt.Errorf("%w (and opening the audit-error issue failed: %v)", err, ierr)
+	}
+	return fail(cmd, err)
+}
+
 // runAudit returns the number of issues opened.
 func runAudit(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, branch, before, after string) (int, error) {
+	// Before the bootstrap push there is no frame to audit against.
+	if _, ok, err := c.Entry(repo, before, allowedSignersPath); err != nil {
+		return 0, err
+	} else if !ok {
+		fmt.Fprintf(cmd.OutOrStdout(), "frame not bootstrapped at %s; skipping audit\n", before)
+		return 0, nil
+	}
 	changes, err := c.Compare(repo, before, after)
 	if err != nil {
 		return 0, err
@@ -238,8 +243,8 @@ func runAudit(cmd *cobra.Command, c github.Client, host ghhost.Host, repo, branc
 	}
 	sort.Slice(prs, func(i, j int) bool { return prs[i].Number < prs[j].Number })
 
-	// Evaluate everything before opening any issue, so an internal error
-	// opens none.
+	// Evaluate everything before opening any report issue, so an internal
+	// error opens only the "could not run" issue.
 	type report struct {
 		pr           int
 		paths, notes []string
