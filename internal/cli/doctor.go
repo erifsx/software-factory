@@ -10,6 +10,7 @@ import (
 
 	"github.com/erifsx/software-factory/internal/config"
 	"github.com/erifsx/software-factory/internal/doctor"
+	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
 func newDoctorCmd() *cobra.Command {
@@ -39,8 +40,10 @@ func newDoctorCmd() *cobra.Command {
 					out, err := exec.Command(name, args...).CombinedOutput()
 					return string(out), err
 				},
-				Stat: os.Stat,
+				Stat:   os.Stat,
+				Getenv: os.Getenv,
 			}
+			env.User, env.UserErr = userconfig.Load()
 			if root, err := git(dir, "rev-parse", "--show-toplevel"); err == nil {
 				env.Root = root
 			}

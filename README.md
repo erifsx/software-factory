@@ -12,11 +12,23 @@ A factory-in-a-box for building software with AI coding agents.
 |---|---|
 | `factory init --bootstrap --owner <login>` | Writes the repo kit: `AGENTS.md`, the frame block in CODEOWNERS, banned-text and JSON-pin rules, CI workflows, git hooks and Claude Code hooks. It enrolls your signing keys and creates the first commit. |
 | `factory frame check` | The local tripwire. It flags frame changes and blocks banned shortcuts (`eslint-disable`, `--no-verify`, skipped tests…) and loosened config. |
-| `factory frame ratify <pr>` | Lists a PR's frame changes, then signs them with `--sign` using 1Password, Secretive (Secure Enclave) or a key file. |
+| `factory frame ratify <pr>` | Lists a PR's frame changes, then signs them with `--sign` using `--signer op:op://<vault>/<item>` (the 1Password CLI fetches the key for each signature, so 1Password asks every time), `1password` (SSH agent), `mac` (Secretive, Secure Enclave) or `file:<key>`. |
 | `factory frame verify --pr <n>` | Runs in CI. It verifies signatures against the base branch's `allowed_signers` and sets the `factory/frame` check run. |
 | `factory frame audit` | Runs after a merge. It opens an issue if an unsigned frame change ever lands, including through direct pushes and force-pushes. |
-| `factory keys add` | Enrolls a signing key. |
+| `factory keys add` | Enrolls a signing key from any of the same signers (`op:` reads the item's public key with `op read`). |
 | `factory doctor` | Checks your tools, signers, config and whether GitHub can actually block merges on this repo. |
+
+Signing for a frame change should prove a person is present. The `1password` SSH-agent signer may reuse a cached approval, so an agent session on the same machine could sign without a prompt. Prefer `op`: it signs out of the 1Password CLI, reads the private key into memory only, loads it into a private, short-lived `ssh-agent`, signs and signs out again, so 1Password asks on every signature.
+
+Your key reference is personal, so it lives in your user config, `~/.config/factory/factory.yaml` (or `$XDG_CONFIG_HOME/factory/factory.yaml`), never in the repo:
+
+```yaml
+signing:
+  signer: op                      # default --signer: op | 1password | mac | file:<private key path>
+  op_key_ref: op://<vault>/<item> # the 1Password item that holds your SSH key
+```
+
+`--signer op:op://<vault>/<item>` wins; a bare `--signer op` uses `$FACTORY_OP_KEY_REF`, then `signing.op_key_ref`. No vault is assumed. Without `--signer`, commands use `signing.signer`. `factory doctor` shows which signer and key reference apply.
 
 Supports github.com, GitHub Enterprise Cloud (`*.ghe.com`) and GitHub Enterprise Server.
 

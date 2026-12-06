@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/erifsx/software-factory/internal/ratify"
+	"github.com/erifsx/software-factory/internal/userconfig"
 )
 
 var acceptedKeyTypes = map[string]bool{
@@ -127,8 +128,57 @@ func AddKey(repoDir, login, keyLine string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// signerHelp documents --signer for keys add and init (file: names a public key).
+const signerHelp = "1password, mac, op:op://<vault>/<item>, op, or file:<pubkey path>. " +
+	"op fetches the key with the 1Password CLI, so 1Password asks on every use; bare op reads the item " +
+	"reference from $FACTORY_OP_KEY_REF or signing.op_key_ref in ~/.config/factory/factory.yaml. " +
+	"The 1password (SSH agent) signer may reuse cached approvals: prefer op when proof of presence matters. " +
+	"Default: signing.signer from ~/.config/factory/factory.yaml"
+
+// opSigner builds the op signer for spec (op or op:<ref>). The item reference
+// comes from the spec, else $FACTORY_OP_KEY_REF, else the user config's
+// signing.op_key_ref; no vault is ever assumed. The user config is read only
+// for a bare op.
+func opSigner(spec string) (ratify.OPSigner, error) {
+	var cfg *userconfig.Config
+	if spec == "op" {
+		c, err := userconfig.Load()
+		if err != nil {
+			return ratify.OPSigner{}, err
+		}
+		cfg = c
+	}
+	ref, _, err := userconfig.ResolveOPRef(spec, cfg, os.Getenv)
+	if err != nil {
+		return ratify.OPSigner{}, err
+	}
+	return ratify.OPSigner{ItemRef: ref}, nil
+}
+
+// configSigner returns signing.signer from the user config ("" if unset).
+// pub is true for keys add and init, whose file: names a public key: the
+// configured file:<private key> then becomes file:<private key>.pub.
+func configSigner(pub bool) (string, error) {
+	cfg, err := userconfig.Load()
+	if err != nil {
+		return "", err
+	}
+	s := cfg.Signing.Signer
+	if p, ok := strings.CutPrefix(s, "file:"); ok && pub && !strings.HasSuffix(p, ".pub") {
+		s += ".pub"
+	}
+	return s, nil
+}
+
 // resolveKey returns the public key line for signer.
 func resolveKey(signer, comment string) (string, error) {
+	if userconfig.IsOP(signer) {
+		s, err := opSigner(signer)
+		if err != nil {
+			return "", err
+		}
+		return s.PublicKey()
+	}
 	if p, ok := strings.CutPrefix(signer, "file:"); ok {
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -149,7 +199,7 @@ func resolveKey(signer, comment string) (string, error) {
 		sock = ratify.SecretiveSocket()
 		hint = "install Secretive and create a key"
 	default:
-		return "", fmt.Errorf("unknown signer %q (want 1password, mac or file:<pubkey path>)", signer)
+		return "", fmt.Errorf("unknown signer %q (want 1password, mac, op[:op://<vault>/<item>] or file:<pubkey path>)", signer)
 	}
 	if sock == "" {
 		return "", fmt.Errorf("signer %s is unavailable: %s", signer, hint)
@@ -190,14 +240,24 @@ func newKeysCmd() *cobra.Command {
 	keys.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	var signer, login, comment, repoDir string
 	add := &cobra.Command{
-		Use:   "add --signer 1password|mac|file:<pubkey> --as <login> [--key-comment <substr>]",
+		Use:   "add [--signer 1password|mac|op[:op://<vault>/<item>]|file:<pubkey>] --as <login> [--key-comment <substr>]",
 		Short: "Enroll a signing key in .factory/allowed_signers",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 0 {
 				return usageErr(cmd, fmt.Errorf("unexpected arguments: %v", args))
 			}
-			if signer == "" || login == "" {
-				return usageErr(cmd, errors.New("--signer and --as are required"))
+			if login == "" {
+				return usageErr(cmd, errors.New("--as is required"))
+			}
+			if signer == "" {
+				s, err := configSigner(true)
+				if err != nil {
+					return usageErr(cmd, err)
+				}
+				if s == "" {
+					return usageErr(cmd, errors.New("--signer is required (or set signing.signer in ~/.config/factory/factory.yaml)"))
+				}
+				signer = s
 			}
 			if !ratify.ValidPrincipal(login) {
 				return usageErr(cmd, fmt.Errorf("invalid GitHub login %q", login))
@@ -222,7 +282,7 @@ func newKeysCmd() *cobra.Command {
 			return nil
 		},
 	}
-	add.Flags().StringVar(&signer, "signer", "", "1password, mac, or file:<pubkey path>")
+	add.Flags().StringVar(&signer, "signer", "", signerHelp)
 	add.Flags().StringVar(&login, "as", "", "GitHub login to enroll the key for")
 	add.Flags().StringVar(&comment, "key-comment", "", "select the agent key whose comment contains this text")
 	add.Flags().StringVar(&repoDir, "repo-dir", "", "repository top-level (default: git top-level of cwd)")

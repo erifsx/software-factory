@@ -32,7 +32,7 @@ func newInitCmd() *cobra.Command {
 	var force, bootstrap bool
 	var signers []string
 	c := &cobra.Command{
-		Use:   "init --owner <login> [--profile ts-web] [--force] [--bootstrap [--signer 1password|mac|file:<pubkey> ...]]",
+		Use:   "init --owner <login> [--profile ts-web] [--force] [--bootstrap [--signer 1password|mac|op[:op://<vault>/<item>]|file:<pubkey> ...]]",
 		Short: "Write the factory repo kit and frame",
 		Long: "Write the factory repo kit: AGENTS.md, the CODEOWNERS frame, rule files, workflows and hooks.\n" +
 			"Existing files are skipped unless --force; the CODEOWNERS frame block is always merged.\n" +
@@ -94,6 +94,15 @@ func newInitCmd() *cobra.Command {
 					paths = append(paths, p)
 				}
 			}
+			if !cmd.Flags().Changed("signer") {
+				s, err := configSigner(true)
+				if err != nil {
+					return usageErr(cmd, err)
+				}
+				if s != "" {
+					signers = []string{s}
+				}
+			}
 			return runBootstrap(cmd, root, owner, comment, signers, paths)
 		},
 	}
@@ -101,7 +110,7 @@ func newInitCmd() *cobra.Command {
 	c.Flags().StringVar(&profile, "profile", "", "stack profile: ts-web")
 	c.Flags().BoolVar(&force, "force", false, "overwrite existing kit files")
 	c.Flags().BoolVar(&bootstrap, "bootstrap", false, "enroll signing keys and create the bootstrap commit")
-	c.Flags().StringArrayVar(&signers, "signer", []string{"1password", "mac"}, "signer to enroll with --bootstrap: 1password, mac or file:<pubkey path> (repeatable)")
+	c.Flags().StringArrayVar(&signers, "signer", []string{"1password", "mac"}, "signer to enroll with --bootstrap (repeatable): "+signerHelp+", else 1password and mac")
 	c.Flags().StringVar(&comment, "key-comment", "", "select the agent key whose comment contains this text")
 	c.Flags().StringVar(&repoDir, "repo-dir", "", "repository directory (default: git top-level of cwd)")
 	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
