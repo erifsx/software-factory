@@ -52,3 +52,7 @@ This project stands on other people's ideas.
 - **[superpowers](https://github.com/obra/superpowers)**, by Jesse Vincent: the brainstorm → spec → plan → subagent-driven workflow this repo was built with. `factory init` output is compatible with it.
 
 More detail, with per-source notes: [docs/research/2026-12-06-research-notes.md](docs/research/2026-12-06-research-notes.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
