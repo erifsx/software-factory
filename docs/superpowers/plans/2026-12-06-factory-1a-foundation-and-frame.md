@@ -60,6 +60,8 @@ When this plan is done, a GitHub repo is guarded by a signed frame. That holds e
   - `//nolint`
   - `--no-verify`
   - `t.Skip(`
+  - `t.Skipf(`
+  - `t.SkipNow(`
   - `pytest.mark.skip`
   - `it.skip(`
   - `describe.skip(`

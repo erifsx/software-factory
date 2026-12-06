@@ -56,7 +56,7 @@ func setup(t *testing.T) *env {
 	t.Helper()
 	for _, tool := range []string{"git", "ssh-keygen"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s not available", tool)
+			t.Fatalf("%s not available: %v", tool, err)
 		}
 	}
 	tmp := t.TempDir()

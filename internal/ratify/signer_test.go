@@ -40,7 +40,7 @@ func samplePayload() Payload {
 func genKey(t *testing.T, dir, name string) string {
 	t.Helper()
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skip("ssh-keygen not available")
+		t.Fatalf("ssh-keygen not available: %v", err)
 	}
 	path := filepath.Join(dir, name)
 	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", path).CombinedOutput(); err != nil {
@@ -135,7 +135,7 @@ func TestVerifyWrongNamespace(t *testing.T) {
 func TestAgentSigner(t *testing.T) {
 	for _, b := range []string{"ssh-agent", "ssh-add", "ssh-keygen"} {
 		if _, err := exec.LookPath(b); err != nil {
-			t.Skipf("%s not available", b)
+			t.Fatalf("%s not available: %v", b, err)
 		}
 	}
 	dir, err := os.MkdirTemp("", "fa")
@@ -147,7 +147,7 @@ func TestAgentSigner(t *testing.T) {
 	sock := filepath.Join(dir, "a.sock")
 	agent := exec.Command("ssh-agent", "-D", "-a", sock)
 	if err := agent.Start(); err != nil {
-		t.Skipf("cannot start ssh-agent: %v", err)
+		t.Fatalf("cannot start ssh-agent: %v", err)
 	}
 	t.Cleanup(func() { _ = agent.Process.Kill(); _ = agent.Wait() })
 	deadline := time.Now().Add(5 * time.Second)
@@ -156,7 +156,7 @@ func TestAgentSigner(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Skip("ssh-agent did not create its socket within 5s (could not bind?)")
+			t.Fatalf("ssh-agent did not create its socket within 5s (could not bind?)")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

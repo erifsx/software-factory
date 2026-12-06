@@ -148,6 +148,7 @@ const (
 var (
 	errBaseCodeowners = errors.New("base CODEOWNERS missing or invalid")
 	errPRChanged      = errors.New("PR changed during check; re-run")
+	errBaseMissing    = errors.New("base frame missing required entries")
 	errNotRegular     = errors.New("not a regular file")
 )
 
@@ -370,24 +371,46 @@ func parsePRNumber(s string) (int, error) {
 	return n, nil
 }
 
-func parseSigner(spec, pubkey string) (ratify.Signer, error) {
+// parseSigner builds the signer for --signer spec. For the 1password and mac
+// agents the public key is pubkey when given, otherwise the agent key chosen
+// as `keys add` chooses it (comment selects among several); it is written to a
+// temporary file that cleanup removes. file:<path> is a private key path.
+func parseSigner(spec, pubkey, comment string) (s ratify.Signer, cleanup func(), err error) {
+	cleanup = func() {}
 	switch {
 	case spec == "1password" || spec == "mac":
-		if pubkey == "" {
-			return nil, fmt.Errorf("--signer %s needs --pubkey <path to the public key>", spec)
-		}
 		sock := ratify.OnePasswordSocket()
 		if spec == "mac" {
 			sock = ratify.SecretiveSocket()
 		}
 		if sock == "" {
-			return nil, errors.New("cannot locate the SSH agent socket: home directory unknown")
+			return nil, cleanup, errors.New("cannot locate the SSH agent socket: home directory unknown")
 		}
-		return ratify.AgentSigner{Socket: sock, PubKeyPath: pubkey}, nil
+		if pubkey == "" {
+			line, err := resolveKey(spec, comment)
+			if err != nil {
+				return nil, cleanup, err
+			}
+			f, err := os.CreateTemp("", "factory-pubkey-*.pub")
+			if err != nil {
+				return nil, cleanup, err
+			}
+			cleanup = func() { os.Remove(f.Name()) }
+			_, werr := f.WriteString(line + "\n")
+			if cerr := f.Close(); werr == nil {
+				werr = cerr
+			}
+			if werr != nil {
+				cleanup()
+				return nil, func() {}, werr
+			}
+			pubkey = f.Name()
+		}
+		return ratify.AgentSigner{Socket: sock, PubKeyPath: pubkey}, cleanup, nil
 	case strings.HasPrefix(spec, "file:") && len(spec) > len("file:"):
-		return ratify.FileSigner{KeyPath: strings.TrimPrefix(spec, "file:")}, nil
+		return ratify.FileSigner{KeyPath: strings.TrimPrefix(spec, "file:")}, cleanup, nil
 	}
-	return nil, fmt.Errorf("invalid --signer %q: want 1password, mac or file:<path>", spec)
+	return nil, cleanup, fmt.Errorf("invalid --signer %q: want 1password, mac or file:<path>", spec)
 }
 
 // fail reports a runtime error on stderr and exits 3.
@@ -429,7 +452,7 @@ func formatOwners(owners []frame.Owner) string {
 }
 
 func newFrameRatifyCmd() *cobra.Command {
-	var repoFlag, sign, signerSpec, as, pubkey string
+	var repoFlag, sign, signerSpec, as, pubkey, comment string
 	c := &cobra.Command{
 		Use:   "ratify <pr>",
 		Short: "List a PR's frame changes and their code, or sign them with --sign",
@@ -437,7 +460,9 @@ func newFrameRatifyCmd() *cobra.Command {
 			"With --sign <code> --signer 1password|mac|file:<path> --as <login>, sign the\n" +
 			"changes and post the signature as a PR comment. Post it with your own GitHub\n" +
 			"account (the one named by --as): a ratification in a comment by anyone else is\n" +
-			"ignored. Exit 3 on errors.",
+			"ignored. The 1password and mac signers pick the agent key as `factory keys add`\n" +
+			"does (--key-comment selects among several; --pubkey overrides). Unlike in\n" +
+			"`keys add`, file:<path> is the private key path. Exit 3 on errors.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 {
 				return usageErr(cmd, errors.New("want exactly one PR number"))
@@ -451,13 +476,16 @@ func newFrameRatifyCmd() *cobra.Command {
 			if err != nil {
 				return usageErr(cmd, err)
 			}
-			signing := sign != "" || signerSpec != "" || as != "" || pubkey != ""
+			signing := sign != "" || signerSpec != "" || as != "" || pubkey != "" || comment != ""
 			var signer ratify.Signer
 			if signing {
 				if sign == "" || signerSpec == "" || as == "" {
 					return usageErr(cmd, errors.New("--sign, --signer and --as are required together"))
 				}
-				if signer, err = parseSigner(signerSpec, pubkey); err != nil {
+				var cleanup func()
+				signer, cleanup, err = parseSigner(signerSpec, pubkey, comment)
+				defer cleanup()
+				if err != nil {
 					return usageErr(cmd, err)
 				}
 			}
@@ -533,9 +561,10 @@ func newFrameRatifyCmd() *cobra.Command {
 	c.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error { return usageErr(cmd, err) })
 	c.Flags().StringVar(&repoFlag, "repo", "", "repository as owner/name (default: $GITHUB_REPOSITORY or the origin remote)")
 	c.Flags().StringVar(&sign, "sign", "", "sign the changes whose listed code is this")
-	c.Flags().StringVar(&signerSpec, "signer", "", "1password, mac or file:<private key path>")
+	c.Flags().StringVar(&signerSpec, "signer", "", "1password, mac or file:<private key path> (unlike `keys add`, where file: names a public key)")
 	c.Flags().StringVar(&as, "as", "", "your GitHub login, as enrolled in .factory/allowed_signers")
-	c.Flags().StringVar(&pubkey, "pubkey", "", "public key path (required for the 1password and mac signers)")
+	c.Flags().StringVar(&pubkey, "pubkey", "", "public key path for the 1password and mac signers (default: the agent's key, as `keys add` picks it)")
+	c.Flags().StringVar(&comment, "key-comment", "", "select the agent key whose comment contains this text (1password and mac signers)")
 	return c
 }
 
@@ -546,7 +575,11 @@ func (t teamResolver) Members(team string) ([]string, error) { return t.c.TeamMe
 
 // unsignedDescription lists unsigned paths within maxDescription runes.
 func unsignedDescription(paths []string) string {
-	s := "unsigned: " + strings.Join(paths, ", ")
+	shown := make([]string, len(paths))
+	for i, p := range paths {
+		shown[i] = display(p)
+	}
+	s := "unsigned: " + strings.Join(shown, ", ")
 	if r := []rune(s); len(r) > maxDescription {
 		return string(r[:maxDescription-3]) + "..."
 	}
@@ -599,7 +632,7 @@ func unsignedSummary(n int, paths []string) string {
 	b.WriteString(head)
 	size := utf8.RuneCountInString(head) + utf8.RuneCountInString(tail) + reserve
 	for i, p := range paths {
-		line := fmt.Sprintf("- `%s`\n", p)
+		line := fmt.Sprintf("- `%s`\n", display(p))
 		if size += utf8.RuneCountInString(line); size > maxSummary {
 			fmt.Fprintf(&b, "- … %d more\n", len(paths)-i)
 			break
@@ -644,7 +677,7 @@ func newFrameVerifyCmd() *cobra.Command {
 			pf, err := buildPayload(client, repo, n)
 			internal := func(err error) error {
 				desc := "frame verification error; see CI logs"
-				for _, known := range []error{errBaseCodeowners, errPRChanged} {
+				for _, known := range []error{errBaseCodeowners, errPRChanged, errBaseMissing} {
 					if errors.Is(err, known) {
 						desc = known.Error()
 					}
@@ -658,6 +691,11 @@ func newFrameVerifyCmd() *cobra.Command {
 			}
 			if err != nil {
 				return internal(err)
+			}
+			// A base frame without every required entry cannot be trusted to
+			// judge the PR: fail closed.
+			if m := pf.base.MissingRequired(); len(m) > 0 {
+				return internal(fmt.Errorf("%w: %s", errBaseMissing, strings.Join(m, ", ")))
 			}
 			state, desc, summary, err := verdict(client, repo, n, pf)
 			if err != nil {

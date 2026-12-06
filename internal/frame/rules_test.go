@@ -101,7 +101,7 @@ func TestLoadBanned(t *testing.T) {
 }
 
 func TestDefaultBanned(t *testing.T) {
-	want := []string{"eslint-disable", "@ts-expect-error", "@ts-ignore", "# type: ignore", "//nolint", "--no-verify", "t.Skip(", "pytest.mark.skip", "it.skip(", "describe.skip("}
+	want := []string{"eslint-disable", "@ts-expect-error", "@ts-ignore", "# type: ignore", "//nolint", "--no-verify", "t.Skip(", "t.Skipf(", "t.SkipNow(", "pytest.mark.skip", "it.skip(", "describe.skip("}
 	got := DefaultBanned()
 	if len(got) != len(want) {
 		t.Fatal(got)

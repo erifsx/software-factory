@@ -119,7 +119,7 @@ func TestKeysAddMissingSocket(t *testing.T) {
 
 func TestKeysAddedLineVerifies(t *testing.T) {
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skip("no ssh-keygen")
+		t.Fatalf("ssh-keygen not available: %v", err)
 	}
 	kd := t.TempDir()
 	key := filepath.Join(kd, "id")
@@ -138,5 +138,49 @@ func TestKeysAddedLineVerifies(t *testing.T) {
 	allowed, _ := os.ReadFile(filepath.Join(dir, ".factory", "allowed_signers"))
 	if err := ratify.Verify(data, sig, allowed, "alice"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// frame ratify's agent signers pick the public key from the agent listing,
+// as keys add does; --pubkey overrides the lookup.
+func TestParseSignerUsesAgentKey(t *testing.T) {
+	fakeSock(t)
+	fakeAgent(t, "ssh-ed25519 "+keyA+" laptop", "ssh-ed25519 "+keyB+" desk")
+
+	s, cleanup, err := parseSigner("1password", "", "desk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	as, ok := s.(ratify.AgentSigner)
+	if !ok || as.Socket != ratify.OnePasswordSocket() {
+		t.Fatalf("signer %#v", s)
+	}
+	if pub, err := as.PublicKey(); err != nil || pub != "ssh-ed25519 "+keyB+" desk" {
+		t.Fatalf("public key %q, %v", pub, err)
+	}
+	cleanup()
+	if _, err := os.Stat(as.PubKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("temporary public key not removed: %v", err)
+	}
+
+	// Two keys and no comment: ambiguous, as in keys add.
+	if _, cleanup, err := parseSigner("1password", "", ""); err == nil || !strings.Contains(err.Error(), "--key-comment") {
+		t.Fatalf("err = %v", err)
+	} else {
+		cleanup()
+	}
+
+	// --pubkey overrides the agent lookup.
+	fakeAgent(t) // an empty agent would fail the lookup
+	s, cleanup, err = parseSigner("1password", "/keys/id.pub", "")
+	defer cleanup()
+	if err != nil || s.(ratify.AgentSigner).PubKeyPath != "/keys/id.pub" {
+		t.Fatalf("signer %#v, %v", s, err)
+	}
+
+	// file: is the private key path.
+	s, _, err = parseSigner("file:/keys/id", "", "")
+	if err != nil || s.(ratify.FileSigner).KeyPath != "/keys/id" {
+		t.Fatalf("signer %#v, %v", s, err)
 	}
 }

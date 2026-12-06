@@ -41,7 +41,7 @@ type keys struct{ alice, bob, mallory string }
 func genKeys(t *testing.T) keys {
 	t.Helper()
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skipf("ssh-keygen not available")
+		t.Fatalf("ssh-keygen not available: %v", err)
 	}
 	dir := t.TempDir()
 	gen := func(name string) string {
@@ -387,6 +387,32 @@ func TestVerifyMissingBaseCodeowners(t *testing.T) {
 	}
 	if s := lastCheck(t, f); s.Conclusion != "failure" || s.Title != "base CODEOWNERS missing or invalid" {
 		t.Fatalf("status %+v", s)
+	}
+}
+
+// A base frame lacking a required entry cannot judge the PR: verify fails closed.
+func TestVerifyBaseFrameMissingRequired(t *testing.T) {
+	f := newFakePR(t, "")
+	f.SetFile(tRepo, tBase, ".github/CODEOWNERS", strings.Replace(ratifyOwners, "/Makefile @alice\n", "", 1))
+	useFake(t, f)
+	code, out := runVerify(t)
+	if code != 3 || !strings.Contains(out, "/Makefile") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if s := lastCheck(t, f); s.Conclusion != "failure" || s.Title != "base frame missing required entries" || s.SHA != tHead {
+		t.Fatalf("status %+v", s)
+	}
+}
+
+// Paths in check run text go through display(), so a crafted name cannot
+// forge lines in the check run.
+func TestUnsignedCheckRunTextQuotesPaths(t *testing.T) {
+	paths := []string{"a\nforged", "b"}
+	if d := unsignedDescription(paths); d != `unsigned: "a\nforged", b` {
+		t.Errorf("description %q", d)
+	}
+	if s := unsignedSummary(7, paths); !strings.Contains(s, "- `\"a\\nforged\"`\n") || strings.Contains(s, "a\nforged") {
+		t.Errorf("summary %q", s)
 	}
 }
 

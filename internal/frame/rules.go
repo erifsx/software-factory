@@ -153,6 +153,8 @@ func DefaultBanned() []BannedRule {
 		{"//nolint", "suppressing linters hides problems instead of resolving them"},
 		{"--no-verify", "skipping git hooks bypasses required checks"},
 		{"t.Skip(", "skipping tests hides failures instead of fixing them"},
+		{"t.Skipf(", "skipping tests hides failures instead of fixing them"},
+		{"t.SkipNow(", "skipping tests hides failures instead of fixing them"},
 		{"pytest.mark.skip", "skipping tests hides failures instead of fixing them"},
 		{"it.skip(", "skipping tests hides failures instead of fixing them"},
 		{"describe.skip(", "skipping tests hides failures instead of fixing them"},
