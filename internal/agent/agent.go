@@ -65,6 +65,7 @@ type Request struct {
 	MaxCostUSD        float64 // 0 omits the flag
 	Timeout           time.Duration
 	Image             string
+	Name              string      // container name (sandbox.Spec.Name); empty lets the runner pick one
 	Sandbox           SandboxKind // SandboxContainer or SandboxHost
 	Log               io.Writer   // redacting; receives stdout and stderr
 }
@@ -174,6 +175,7 @@ func Run(ctx context.Context, a Agent, runner sandbox.Runner, r Request) (Result
 		stderr = &teeWriter{log: log}
 	}
 	sr, err := runner.Run(ctx, sandbox.Spec{
+		Name:     r.Name,
 		Image:    r.Image,
 		Worktree: r.Worktree,
 		Scratch:  r.Scratch,

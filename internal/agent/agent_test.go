@@ -142,6 +142,7 @@ func TestRunBlocked(t *testing.T) {
 	var log bytes.Buffer
 	r := baseRequest(t)
 	r.Log = &log
+	r.Name = "factory-run-plan"
 	f := &fakeRunner{
 		stdout: string(readFixture(t, "claude.json")),
 		stderr: "warning on stderr\n",
@@ -161,7 +162,7 @@ func TestRunBlocked(t *testing.T) {
 	if !reflect.DeepEqual(f.got.Cmd, a.Command(r)) {
 		t.Fatalf("Cmd = %q", f.got.Cmd)
 	}
-	if f.got.Worktree != r.Worktree || f.got.Scratch != r.Scratch || f.got.Image != r.Image || f.got.Timeout != r.Timeout {
+	if f.got.Worktree != r.Worktree || f.got.Scratch != r.Scratch || f.got.Image != r.Image || f.got.Timeout != r.Timeout || f.got.Name != r.Name {
 		t.Fatalf("Spec = %+v", f.got)
 	}
 	if f.got.Env["FACTORY_RUN"] != "1" || f.got.Env["ANTHROPIC_API_KEY"] != "k" {

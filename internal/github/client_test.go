@@ -584,3 +584,101 @@ func TestAuthenticatedLoginActionsTokenFallsBackToBot(t *testing.T) {
 		t.Fatalf("want an error outside Actions, got %q", got)
 	}
 }
+
+func TestIssue(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/widgets/issues/7":
+			fmt.Fprint(w, `{"number":7,"title":"Add X","body":"b","state":"open","user":{"login":"alice"}}`)
+		case "/repos/acme/widgets/issues/8":
+			fmt.Fprint(w, `{"number":8,"title":"PR","body":"","state":"open","user":{"login":"bob"},"pull_request":{"url":"u"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	got, err := c.Issue("acme/widgets", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Issue{Number: 7, Title: "Add X", Body: "b", Author: "alice", State: "open"}
+	if got != want {
+		t.Fatalf("got %+v want %+v", got, want)
+	}
+	if _, err := c.Issue("acme/widgets", 8); err == nil || !strings.Contains(err.Error(), "pull request") {
+		t.Fatalf("PR accepted as issue: %v", err)
+	}
+	if _, err := c.Issue("acme/widgets", 9); err == nil {
+		t.Fatal("missing issue accepted")
+	}
+}
+
+func TestPermission(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/widgets/collaborators/alice/permission":
+			fmt.Fprint(w, `{"permission":"write","role_name":"maintain"}`)
+		case "/repos/acme/widgets/collaborators/broken/permission":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	if p, err := c.Permission("acme/widgets", "alice"); err != nil || p != "write" {
+		t.Fatalf("alice: %q, %v", p, err)
+	}
+	if p, err := c.Permission("acme/widgets", "stranger"); err != nil || p != "none" {
+		t.Fatalf("stranger: %q, %v", p, err)
+	}
+	if _, err := c.Permission("acme/widgets", "broken"); err == nil {
+		t.Fatal("server error accepted")
+	}
+	for _, bad := range []string{"", "a/b", "../x"} {
+		if _, err := c.Permission("acme/widgets", bad); err == nil {
+			t.Errorf("user %q accepted", bad)
+		}
+	}
+}
+
+func TestCreatePR(t *testing.T) {
+	var got map[string]any
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/repos/acme/widgets/pulls" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"number":42}`)
+	})
+	n, err := c.CreatePR("acme/widgets", "factory/7-add-x", "main", "Add X", "Closes #7", true)
+	if err != nil || n != 42 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	want := map[string]any{"head": "factory/7-add-x", "base": "main", "title": "Add X", "body": "Closes #7", "draft": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("body %v", got)
+	}
+}
+
+func TestFakeIssuePermissionCreatePR(t *testing.T) {
+	f := NewFake()
+	f.AddIssue("acme/widgets", Issue{Number: 7, Title: "T", Author: "alice", State: "open"})
+	f.SetPermission("acme/widgets", "alice", "admin")
+	if is, err := f.Issue("acme/widgets", 7); err != nil || is.Title != "T" {
+		t.Fatalf("%+v %v", is, err)
+	}
+	if _, err := f.Issue("acme/widgets", 8); err == nil {
+		t.Fatal("missing issue")
+	}
+	if p, _ := f.Permission("acme/widgets", "alice"); p != "admin" {
+		t.Fatalf("perm %q", p)
+	}
+	if p, _ := f.Permission("acme/widgets", "bob"); p != "none" {
+		t.Fatalf("perm %q", p)
+	}
+	n, err := f.CreatePR("acme/widgets", "h", "main", "T", "B", true)
+	if err != nil || n == 0 || len(f.CreatedPRs) != 1 || !f.CreatedPRs[0].Draft || f.CreatedPRs[0].Head != "h" {
+		t.Fatalf("%d %v %+v", n, err, f.CreatedPRs)
+	}
+}

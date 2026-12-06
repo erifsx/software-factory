@@ -20,6 +20,12 @@ type IssueCall struct {
 	Labels            []string
 }
 
+// CreatePRCall records one CreatePR call.
+type CreatePRCall struct {
+	Repo, Head, Base, Title, Body string
+	Draft                         bool
+}
+
 // Fake is an in-memory Client for tests. Maps are keyed by Key(repo, n) for
 // PR data, by repo+"@"+base+"..."+head for comparisons and by
 // repo+"@"+ref+":"+path for file contents and modes.
@@ -38,6 +44,9 @@ type Fake struct {
 	Required   map[string][]string // repo@branch -> required status check contexts
 	CheckRuns  []CheckRunCall
 	Issues     []IssueCall
+	IssueData  map[string]Issue  // Key(repo, n) -> issue, for Issue
+	Perms      map[string]string // repo+"@"+user -> permission; "none" if unset
+	CreatedPRs []CreatePRCall
 	Posted     []string // bodies posted through Comment
 	Updated    []string // bodies set through UpdateComment
 	nextID     int64
@@ -61,6 +70,8 @@ func NewFake() *Fake {
 		CommitPRs:  map[string][]PR{},
 		Required:   map[string][]string{},
 		DefaultBr:  map[string]string{},
+		IssueData:  map[string]Issue{},
+		Perms:      map[string]string{},
 		Err:        map[string]error{},
 	}
 }
@@ -300,4 +311,39 @@ func (f *Fake) DefaultBranch(repo string) (string, error) {
 		return b, nil
 	}
 	return "main", nil
+}
+
+// AddIssue sets (or replaces) an issue returned by Issue.
+func (f *Fake) AddIssue(repo string, is Issue) { f.IssueData[Key(repo, is.Number)] = is }
+
+// SetPermission sets user's permission on repo.
+func (f *Fake) SetPermission(repo, user, perm string) { f.Perms[repo+"@"+user] = perm }
+
+func (f *Fake) Issue(repo string, n int) (Issue, error) {
+	if err := f.call("Issue"); err != nil {
+		return Issue{}, err
+	}
+	is, ok := f.IssueData[Key(repo, n)]
+	if !ok {
+		return Issue{}, fmt.Errorf("issue %s not found", Key(repo, n))
+	}
+	return is, nil
+}
+
+func (f *Fake) Permission(repo, user string) (string, error) {
+	if err := f.call("Permission"); err != nil {
+		return "", err
+	}
+	if p, ok := f.Perms[repo+"@"+user]; ok {
+		return p, nil
+	}
+	return "none", nil
+}
+
+func (f *Fake) CreatePR(repo, head, base, title, body string, draft bool) (int, error) {
+	if err := f.call("CreatePR"); err != nil {
+		return 0, err
+	}
+	f.CreatedPRs = append(f.CreatedPRs, CreatePRCall{repo, head, base, title, body, draft})
+	return 100 + len(f.CreatedPRs), nil
 }
